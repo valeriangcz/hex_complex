@@ -697,22 +697,39 @@ class EnvPointsVoxels(PointMap):
     环境体素独有的数据，环境ESDF，环境点云的位置，法向量，密度，粗糙度等
     不需要再单独保存，点云部分包括了最大的计算量，这里只需计算esdf，速度很快"""
     def __init__(self,cloud_file:str,voxel_scale=0.01,*,env_cache_file,rebuild=False):
+        voxel_scale = float(voxel_scale)
+        if not np.isfinite(voxel_scale) or voxel_scale <= 0:
+            raise ValueError("environment voxel_scale must be finite and positive")
         super().__init__(cloud_file)
         """@input cloud_file 点云的原始文件位置
         """
         voxel_file = Path(env_cache_file).expanduser().resolve()
-        self.voxels = Voxels(self._bounds,voxel_scale)
         self.env_esdf = None
         self.env_esdf_flat = None
+        if not rebuild:
+            if not self.ReadEnvVoxels(voxel_file):
+                raise FileNotFoundError(
+                    "environment voxel cache is missing: {}. Run the explicit "
+                    "map cache builder or pass rebuild=True.".format(voxel_file)
+                )
+            # Validate using only three dimensions before allocating grid_index,
+            # center or meshgrid: a coarse cache must not allocate a fine grid.
+            expected_shape = tuple(np.ceil(
+                (self._bounds[:, 1] - self._bounds[:, 0]) / voxel_scale
+            ).astype(np.int64))
+            if self.env_esdf.shape != expected_shape:
+                raise ValueError(
+                    "environment voxel cache shape {} does not match bounds and "
+                    "voxel_scale={} (expected {}). Pass the env_voxel_scale used "
+                    "to build the map; no voxel grid has been allocated.".format(
+                        self.env_esdf.shape, voxel_scale, expected_shape,
+                    )
+                )
+        self.voxels = Voxels(self._bounds,voxel_scale)
         if rebuild:
             print("------------>Build env esdf form point map")
             self.env_esdf = self.BuildESDF(voxel_scale,voxel_file)
             self.env_esdf_flat = self.env_esdf.ravel()
-        elif not self.ReadEnvVoxels(voxel_file):
-            raise FileNotFoundError(
-                "environment voxel cache is missing: {}. Run the explicit "
-                "map cache builder or pass rebuild=True.".format(voxel_file)
-            )
 
     def __enter__(self)->EnvPointsVoxels:
         """方便 with self.hex_state.env_pointsmap_voxels as pointmap:
@@ -901,19 +918,19 @@ class HexState:
 
     # 在线工作空间、承载力与法向硬判据；角度统一用度配置。
     # LEG_MIN_RADIUS = 0.14  # m，距腿基原点的最小半径
-    LEG_BOUNDARY_HARD_MARGIN= 0.02
+    LEG_BOUNDARY_HARD_MARGIN= 0.01
     LEG_BOUNDARY_SOFT_MARGIN = 0.05  # m
     LEG_BOUNDARY_COST_SCALE = 0.03  # m
 
-    LEG_FORCE_HARD_MARGIN = 85.0  # N，位姿检查及代价中的可行点计数
+    LEG_FORCE_HARD_MARGIN = 90.0  # N，位姿检查及代价中的可行点计数
     LEG_FORCE_SOFT_MARGIN = 100.0  # N，低于该值产生力惩罚
     LEG_FORCE_COST_SCALE = 10.0  # N
 
-    LEG_PLANE_HARD_ANGLE_DEG = 22.0
+    LEG_PLANE_HARD_ANGLE_DEG = 10.0
     LEG_PLANE_SOFT_ANGLE_DEG = 10.0
     LEG_PLANE_COST_SCALE = 10.0  # deg
 
-    LEG_XB3_HARD_ANGLE_DEG = 85.0
+    LEG_XB3_HARD_ANGLE_DEG = 90.0
     LEG_XB3_SOFT_ANGLE_DEG = 70.0
     LEG_XB3_COST_SCALE = 10.0  # deg
     LEG_XB3_TRANSITION_DEG = 10.0  # deg，plane 惩罚混合过渡，与 xb3 代价尺度独立
@@ -933,7 +950,8 @@ class HexState:
     def __init__(self,kinematic:Kinematic,sphere_scale:float=np.deg2rad(1.0),*,
                  robot_voxels=None,env_pointsmap_voxels=None,
                  robot_cache_dir=None,point_map_file=None,env_cache_file=None,
-                 body_leg_mesh=None,body_env_mesh=None,rebuild=False):
+                 body_leg_mesh=None,body_env_mesh=None,rebuild=False,
+                 env_voxel_scale=0.01):
         self.kin = kinematic
         if robot_voxels is None:
             required = {
@@ -957,15 +975,18 @@ class HexState:
             if point_map_file is None or env_cache_file is None:
                 raise ValueError("point_map_file and env_cache_file are required")
             env_pointsmap_voxels = EnvPointsVoxels(
-                point_map_file, env_cache_file=env_cache_file, rebuild=rebuild
+                point_map_file, voxel_scale=env_voxel_scale,
+                env_cache_file=env_cache_file, rebuild=rebuild
             )
         self.robot_voxels = robot_voxels
         self.env_pointsmap_voxels = env_pointsmap_voxels
 
-    def _LegNormFeasi(self,R_points:np.ndarray,R_normals:np.ndarray,leg_index:Union[np.ndarray|int]):
+    def _LegNormFeasi(self,R_points:np.ndarray,R_normals:np.ndarray,leg_index:Union[np.ndarray|int],
+                      leg_plane_angle_extra=None):
         """检查这一点是否法向量可行, 先检查这一点法向量与腿部连杆所在平面的夹角是否在范围内，再选出两个解中哪一个解的x_b3可行
 
         @input R_points(N,3)R系下的点 R_normals(N,3)R系下对应的法向量 leg_index:N 或者 int
+        leg_plane_angle_extra 设置为None的时候，使用hard条件，否则给hard条件加上这个再判断
         @output feasible_mask(N,2) 对应的点的两个解的可行性
         """
         pn_x = self.kin.leg_base_p[1,leg_index] - R_points[:,1]
@@ -976,7 +997,8 @@ class HexState:
         R_normals = R_normals/np.maximum(np.linalg.norm(R_normals,axis=1,keepdims=True),eps)
         dot_res = np.sum(R_normals*pn,axis=1)
         #在连杆所在平面的角度锥之内 N,1
-        inside_plane_cone = (np.abs(dot_res) <= np.cos(np.deg2rad(90.0-self.LEG_PLANE_HARD_ANGLE_DEG)))[:,None]
+        cone_angle_deg = self.LEG_PLANE_HARD_ANGLE_DEG if leg_plane_angle_extra is None else self.LEG_PLANE_HARD_ANGLE_DEG+leg_plane_angle_extra
+        inside_plane_cone = (np.abs(dot_res) <= np.cos(np.deg2rad(90.0-cone_angle_deg)))[:,None]
 
         #选择这一点对应的解的分支，采用x_b3的方向判断
         B_points = self.kin._R2B(R_points.T,leg_index) #3,N
@@ -1013,6 +1035,29 @@ class HexState:
 
         return inside_plane_cone&along_with_xb3
 
+    def GetEnvironmentDistance(self, W_points:np.ndarray)->float|np.ndarray:
+        """查询世界系点到环境点云的最近欧氏距离（m），不检查地图范围。
+
+        输入 (3,) 返回 float，输入 (N, 3) 返回 (N,) 数组。
+        复用环境 KDTree，每个点仅查询一个最近点。环境为空时距离为
+        +inf，非有限输入点的距离为 NaN；碰撞阈值由调用方判断。
+        """
+        points = np.asarray(W_points, dtype=np.float64)
+        single = points.shape == (3,)
+        if single:
+            points = points[None, :]
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise ValueError("points must have shape (3,) or (N, 3)")
+        distances = np.full(len(points), np.nan, dtype=np.float64)
+        valid = np.isfinite(points).all(axis=1)
+        if valid.any():
+            tree = self.env_pointsmap_voxels._tree
+            if tree is None:
+                distances[valid] = np.inf
+            else:
+                distances[valid], _ = tree.query(points[valid], k=1)
+        return float(distances[0]) if single else distances
+
     def _LegEnvCollisionFree(self,B_points:np.ndarray,W_T_R:SE3,leg_index:int,ignore_ankle=False,ignore_end=False):
         """给定腿部的点和当前身体位姿和腿部索引 综合 有解&ankle无碰&end无碰 返回检查结果
 
@@ -1024,23 +1069,23 @@ class HexState:
         #grid_size,2,6 -> batch_size,2 针对第i个腿的两个解
         #要使用RobotVoxels中重建的
         reachable_mask = self.robot_voxels.robot_reachable_legs[flat_index,:,leg_index]
-        #拿到ankle关节和末端位置，转换到世界坐标系下，判断与环境的ESDF
+        # ankle 使用到环境点云的最近距离，足端仍使用环境 ESDF。
         #grid_size,2,3 -> batch_size,2,3
         if not ignore_ankle:
-            ankle_pos =np.nan_to_num( self.robot_voxels.leg_voxels.ankle_pos[flat_index].reshape(-1,3), nan=0.0)
+            ankle_pos = self.robot_voxels.leg_voxels.ankle_pos[flat_index].reshape(-1,3)
             ankle_pos = (W_T_R*self.robot_voxels.kin._B2R(ankle_pos.T,leg_index)).T #batch_size*2,3
-            ankle_distance = self.env_pointsmap_voxels.voxels.TrilinearSample(
-                self.env_pointsmap_voxels.env_esdf,ankle_pos,outside_value=-self.LEG_ANKLE_HARD_MARGIN
-            )
-            ankle_free_mask = (ankle_distance>=
-                                self.robot_voxels.leg_voxels.ankle_collide_radi).reshape(-1,2)
+            ankle_distance = self.GetEnvironmentDistance(ankle_pos)
+            ankle_free_mask = (np.isfinite(ankle_distance)&(ankle_distance>=
+                                self.robot_voxels.leg_voxels.ankle_collide_radi)).reshape(-1,2)
         else:
             ankle_free_mask = np.ones_like(reachable_mask,dtype=bool)
         if not ignore_end:
             end_pos = self.robot_voxels.leg_voxels.center[flat_index]
             end_pos = (W_T_R*self.robot_voxels.kin._B2R(end_pos.T,leg_index)).T #batch_size,3
-            ix,iy,iz = self.env_pointsmap_voxels.voxels.Pos2GridIndex(end_pos).T
-            end_free_mask = (self.env_pointsmap_voxels.env_esdf[ix,iy,iz]>=self.LEG_END_HARD_CLEARANCE)[:,None] #batch_size,1
+            end_distance = self.GetEnvironmentDistance(end_pos)
+            end_free_mask = (np.isfinite(end_distance)&(end_distance>=self.LEG_END_HARD_CLEARANCE))[:,None] #batch_size,1
+            # ix,iy,iz = self.env_pointsmap_voxels.voxels.Pos2GridIndex(end_pos).T
+            # end_free_mask = (self.env_pointsmap_voxels.env_esdf[ix,iy,iz]>=self.LEG_END_HARD_CLEARANCE)[:,None] #batch_size,1
         else:
             end_free_mask = np.ones_like(reachable_mask,dtype=bool)
 
@@ -1204,14 +1249,26 @@ class HexState:
         表示该身体点净空至少 BODY_HARD_CLEARANCE（默认 5 cm）。
         第四项形状为 (6, landing_num, 2)，保留两种 IK 分支。
         """
-        _, body_distances = self._BodyEnvironmentDistances(W_T_R)
-        body_cf_mask = body_distances >= self.BODY_HARD_CLEARANCE
+        # _, body_distances = self._BodyEnvironmentDistances(W_T_R)
+        # body_cf_mask = body_distances >= self.BODY_HARD_CLEARANCE
 
         # 环境近邻仅用于选择腿部候选，不限制身体净空查询。
         if points_idx is None:
             _,idx = self.env_pointsmap_voxels._tree.query(W_T_R.t,k=4800)
         else:
             idx = points_idx
+
+        #计算
+        #3,N
+        R_points = (W_T_R.inv()*self.env_pointsmap_voxels.points[idx].T).T
+        in_body_range_mask = self.robot_voxels.body_voxels.IsInsideRange(R_points)#N
+        if in_body_range_mask.any():
+            distance = self.robot_voxels.body_voxels.TrilinearSample(self.robot_voxels.body_voxels.esdf_for_env,
+                                                        R_points[in_body_range_mask],
+                                                        outside_value=0.1)
+            body_cf_mask = distance>=self.BODY_HARD_CLEARANCE
+        else:
+            body_cf_mask = np.array([1],dtype=bool)
 
         #选出附近点中可以被选为可行落脚点的,这里暂时不考虑是否在腿部工作空间内，在循环时才会筛选
         possible_landing_mask = idx<self.env_pointsmap_voxels.landing_count
@@ -1237,14 +1294,16 @@ class HexState:
             B_points = B_points[inside_leg_mask] #N,3
             # 按承载力和最小腿基半径筛选；不启用边界距离或最大半径条件。
             _flat_index = self.robot_voxels.leg_voxels.Pos2FlatIndex(B_points)
-
-            inside_leg_force_range_mask = self.robot_voxels.leg_voxels.mechanical_margin[_flat_index] >=self.LEG_FORCE_HARD_MARGIN
+            #这里稍微加一些可以为stance的检查提供一些裕量，避免在可行性范围附近跳变
+            inside_leg_force_range_mask = self.robot_voxels.leg_voxels.mechanical_margin[_flat_index] >=self.LEG_FORCE_HARD_MARGIN+5.0
             # inside_leg_range_mask = (np.linalg.norm(self.robot_voxels.leg_voxels.center[_flat_index],axis=1)>=self.LEG_MIN_RADIUS)
 
             boundary_distance = self.robot_voxels.leg_voxels.TrilinearSample(
                 self.robot_voxels.to_bound_dist[...,i],B_points,outside_value=-0.01
             )
-            inside_leg_range_mask = boundary_distance>=self.LEG_BOUNDARY_HARD_MARGIN #N
+            inside_leg_range_mask = boundary_distance>=self.LEG_BOUNDARY_HARD_MARGIN+0.01 #N
+            #增加一个距离腿部奇异点的限制
+            away_from_singularity_mask = np.linalg.norm(self.robot_voxels.leg_voxels.center[_flat_index,:2], axis=1) > 0.05
             # # N,2 & N,1 -> N,2
             # inside_leg_range_mask &= (np.linalg.norm(self.robot_voxels.leg_voxels.center[_flat_index],axis=1)<=0.3)
 
@@ -1258,7 +1317,11 @@ class HexState:
             # leg_free_mask = np.zeros_like(inside_leg_mask)
             leg_free_mask = np.zeros((inside_leg_mask.shape[0],2),dtype=bool)
             # leg_free_mask[inside_leg_mask] = collision_free_mask&norm_feasi_mask&inside_leg_range_mask[:,None]
-            leg_free_mask[inside_leg_mask] = collision_free_mask&norm_feasi_mask&inside_leg_force_range_mask[:,None]&inside_leg_range_mask[:,None]
+            leg_free_mask[inside_leg_mask] = collision_free_mask&\
+                                            norm_feasi_mask&\
+                                            inside_leg_force_range_mask[:,None]&\
+                                            away_from_singularity_mask[:,None]&\
+                                            inside_leg_range_mask[:,None]
             #测试取消腿部法向量可行性检查
             # leg_free_mask[inside_leg_mask] = collision_free_mask&inside_leg_range_mask
             leg_point_feasi_mask[i,...]=leg_free_mask
@@ -1290,7 +1353,8 @@ class HexState:
         W_T_R:SE3,
         points_idx:Union[None|np.ndarray]=None,
         sol_index:int=1,
-    )->float:
+        *, return_details:bool=False,
+    ):
         """计算身体碰撞、每腿硬可行点数量和最优六个落脚候选的代价。
 
         身体使用固定的 R 系 STL 表面采样点，在世界系环境 ESDF 中查询
@@ -1302,12 +1366,17 @@ class HexState:
         LEG_FORCE_COST_SCALE（默认 10 N）的平方惩罚，并叠加 to_bound_dist
         插值距离不足 5 cm 的代价；再加上
         法向和 ankle 软代价，每次调用重新选择最低分的最多六个点取平均；
+        ankle 距离通过环境 KDTree 查询中心到最近表面点的欧氏距离，
+        不受 ``points_idx`` 限制，也不检查地图范围；无效查询按
+        ``-LEG_ANKLE_SOFT_MARGIN`` 距离施加有限惩罚。
         ankle 代价按距 LEG_ANKLE_SOFT_MARGIN 的不足量除以
         LEG_ANKLE_COST_SCALE 后平方。硬可行点要求承载力至少
         LEG_FORCE_HARD_MARGIN，并满足边界、法向和 ankle
         判据；不足六个时，另加缺少数量的平方代价。NaN 或负无穷
         承载力按 0 N 处理，正无穷承载力不产生力惩罚。
 
+        ``return_details=True`` 返回 (cost, details)，含原评分计算中的逐点指标，
+        供离线分析复用；默认仍只返回 float，不改变优化代价。
         ``sol_index`` 是全部六条腿共用的 IK 分支索引，只能为 0 或 1。
         """
         if (
@@ -1324,7 +1393,6 @@ class HexState:
         )**2
         eps = 1e-8
 
-        env_voxels = self.env_pointsmap_voxels.voxels
         _, body_distance = self._BodyEnvironmentDistances(W_T_R)
         body_violation = np.maximum(0.0, (self.BODY_SOFT_CLEARANCE-body_distance)/self.BODY_SOFT_CLEARANCE)
         body_cost = float(np.mean(body_violation**2))
@@ -1347,6 +1415,7 @@ class HexState:
         z_axis = np.array([0.0,0.0,1.0],dtype=np.float64)
         worst_point_cost = None
 
+        details = dict(body_distances=body_distance, legs=[]) if return_details else None
         for leg_index in range(6):
             B_points = self.kin._R2B(R_points.T,leg_index).T
             B_normals = self.kin.RVectorToLeg(R_normals.T,leg_index).T
@@ -1365,8 +1434,8 @@ class HexState:
             )
             if not score_mask.any():
                 if worst_point_cost is None:
-                    # 零承载力给出力惩罚上界；距离场插值不低于
-                    # 网格最小值及 outside_value 中的较小者。
+                    # 零承载力给出力惩罚上界；边界插值不低于网格
+                    # 最小值及 outside_value 中的较小者。
                     force_max_cost = (self.LEG_FORCE_SOFT_MARGIN/self.LEG_FORCE_COST_SCALE)**2
                     min_boundary_distance = min(
                         0.0,float(np.min(self.robot_voxels.to_bound_dist))
@@ -1375,10 +1444,8 @@ class HexState:
                         max(0.0,self.LEG_BOUNDARY_SOFT_MARGIN-min_boundary_distance)
                         /self.LEG_BOUNDARY_COST_SCALE
                     )**2
-                    min_ankle_distance = min(
-                        -self.LEG_ANKLE_SOFT_MARGIN,
-                        float(np.min(self.env_pointsmap_voxels.env_esdf)),
-                    )
+                    # 有效点云距离非负；无候选时保留额外的净空惩罚。
+                    min_ankle_distance = -self.LEG_ANKLE_SOFT_MARGIN
                     worst_point_cost = (
                         force_max_cost+boundary_max_cost
                         +((np.pi-np.deg2rad(self.LEG_XB3_SOFT_ANGLE_DEG))/np.deg2rad(self.LEG_XB3_COST_SCALE))**2
@@ -1386,6 +1453,10 @@ class HexState:
                         +((self.LEG_ANKLE_SOFT_MARGIN-min_ankle_distance)/self.LEG_ANKLE_COST_SCALE)**2
                     )
                 leg_costs[leg_index] = self.COST_TARGET_FOOTHOLDS**2+worst_point_cost
+                if return_details:
+                    details["legs"].append({name: np.empty(0, dtype=bool if name == "feasible" else float)
+                        for name in ("landing_indices", "point_cost", "feasible", "mechanical_margin",
+                                     "xb3_angle", "plane_angle", "ankle_distance")})
                 continue
 
             B_points = B_points[score_mask]
@@ -1459,9 +1530,9 @@ class HexState:
             plane_cost = plane_violation**2
 
             W_ankle_pos = (W_T_R*self.kin._B2R(B_ankle_pos.T,leg_index)).T
-            ankle_distance = env_voxels.TrilinearSample(
-                self.env_pointsmap_voxels.env_esdf,W_ankle_pos,
-                outside_value=-self.LEG_ANKLE_SOFT_MARGIN,
+            ankle_distance = self.GetEnvironmentDistance(W_ankle_pos)
+            ankle_distance = np.where(
+                np.isfinite(ankle_distance), ankle_distance, -self.LEG_ANKLE_SOFT_MARGIN,
             )
             ankle_cost = (
                 np.maximum(0.0,self.LEG_ANKLE_SOFT_MARGIN-ankle_distance)
@@ -1476,7 +1547,7 @@ class HexState:
                 (1.0-smooth_step)*plane_cost
                 +smooth_step*plane_max_cost
             )
-            # 边界距离与 ankle 沿用原插值判据，承载力沿用体素查表值；
+            # 边界距离使用插值，ankle 使用环境点云距离，承载力使用体素查表值；
             # 只统计指定分支，一个落脚点只计一次。
             hard_feasible = (
                 (boundary_distance>=self.LEG_BOUNDARY_HARD_MARGIN)
@@ -1487,11 +1558,16 @@ class HexState:
             )
             count_cost = max(self.COST_TARGET_FOOTHOLDS-np.count_nonzero(hard_feasible),0)**2
             point_costs = force_cost+boundary_cost+xb3_cost+plane_cost+ankle_cost
+            if return_details:
+                details["legs"].append(dict(landing_indices=landing_idx[inside_leg_mask][score_mask],
+                    point_cost=point_costs, feasible=hard_feasible, mechanical_margin=mechanical_margin,
+                    xb3_angle=xb3_angle, plane_angle=plane_angle, ankle_distance=ankle_distance))
             selected_count = min(self.COST_TARGET_FOOTHOLDS,point_costs.size)
             best_costs = np.partition(point_costs,selected_count-1)[:selected_count]
             leg_costs[leg_index] = count_cost+float(np.mean(best_costs))
 
-        return float(self.BODY_COST_WEIGHT*body_cost+np.mean(leg_costs))
+        cost = float(self.BODY_COST_WEIGHT*body_cost+np.mean(leg_costs))
+        return (cost, details) if return_details else cost
 
 
     def VisualizeRobotFeasiCheck(self,
@@ -1537,7 +1613,8 @@ class HexState:
         # R_normals = (W_T_R.R.T @ normals.T).T #N,3
         #检查法向量可行性
 
-        norm_feasi_mask = self._LegNormFeasi(R_points,R_normals,leg_indices)[np.arange(R_points.shape[0]),sol_indices] #leg_size,2
+        norm_feasi_mask = self._LegNormFeasi(R_points,R_normals,leg_indices,
+                                             leg_plane_angle_extra=10.0)[np.arange(R_points.shape[0]),sol_indices] #leg_size,2
         # print("norm_feasi_mask=",norm_feasi_mask)
         if not norm_feasi_mask.all():
             print("stance not feasible norm_feasi_mask=",norm_feasi_mask,flush=True)
@@ -1558,23 +1635,29 @@ class HexState:
         reachable_mask = self.robot_voxels.to_bound_dist_flat[flat_index,leg_indices] >= self.LEG_BOUNDARY_HARD_MARGIN
         # reachable_mask &= np.linalg.norm( self.robot_voxels.leg_voxels.center[flat_index],axis=1 ) <= 0.32
 
-        reachable_mask &= self.robot_voxels.leg_voxels.mechanical_margin[flat_index]>=self.LEG_FORCE_HARD_MARGIN
+        within_force_mask = self.robot_voxels.leg_voxels.mechanical_margin[flat_index]>=self.LEG_FORCE_HARD_MARGIN
+
+        # away_from_singularity_mask = np.linalg.norm(self.robot_voxels.leg_voxels.center[_flat_index:,:2], axis=1) > 0.15
+        outside_singular_mask = np.linalg.norm(self.robot_voxels.leg_voxels.center[flat_index,:2], axis=1) > 0.04
+
         # reachable_mask &= np.linalg.norm( self.robot_voxels.leg_voxels.center[flat_index],axis=1 ) >= self.LEG_MIN_RADIUS
 
-        ankle_pos = np.nan_to_num(self.robot_voxels.leg_voxels.ankle_pos[flat_index,sol_indices],nan=0.0)
-        #这里需要满足ankle pos一直在环境的ESDF内，假设这一点可以满足
+        ankle_pos = self.robot_voxels.leg_voxels.ankle_pos[flat_index,sol_indices]
         ankle_pos = ( W_T_R * self.robot_voxels.kin._B2R(ankle_pos.T,leg_indices) ).T 
 
-        ankle_free_mask = \
-        self.env_pointsmap_voxels.voxels.TrilinearSample(self.env_pointsmap_voxels.env_esdf,ankle_pos,outside_value=0.04) >= \
-        self.robot_voxels.leg_voxels.ankle_collide_radi
+        ankle_distance = self.GetEnvironmentDistance(ankle_pos)
+        ankle_free_mask = (np.isfinite(ankle_distance)
+                           &(ankle_distance>=self.robot_voxels.leg_voxels.ankle_collide_radi))
+        feasi_mask = (within_force_mask&outside_singular_mask&reachable_mask&ankle_free_mask).all()
 
-        if not ((reachable_mask&ankle_free_mask).all()):
+        if not feasi_mask:
             print(f"stance not feasible, \
-                  reachable_mask={reachable_mask}, \
-                  ankle_free_mask={ankle_free_mask}",flush=True)
+                  reachable_mask={reachable_mask}\n \
+                  ankle_free_mask={ankle_free_mask}\n\
+                  within_force_mask={within_force_mask}\n\
+                  outside_singular_mask={outside_singular_mask}",flush=True)
 
-        return (reachable_mask&ankle_free_mask).all()
+        return feasi_mask
         # return (inside_mask&ankle_free_mask).all()
 
     def FarestPoints(self,point:np.ndarray,direction:np.ndarray,W_T_R:SE3,leg_index:int,distance=0.08,

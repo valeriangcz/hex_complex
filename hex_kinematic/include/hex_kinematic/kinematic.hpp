@@ -16,6 +16,12 @@ using Angles = Eigen::Matrix<double, 6, 4, Eigen::RowMajor>;
 using Ratios = Eigen::Matrix<double, 6, 1>;
 using Flags = std::array<bool, 6>;
 using Hessian3 = std::array<Mat3, 3>;  // xyz 各分量对三个关节的二阶导数
+using SphereCenters = Eigen::Matrix<double, 4, 3, Eigen::RowMajor>;
+
+struct CollisionSpheresResult {
+  // [leg][sphere, xyz], sphere: thigh, knee, ankle, ankle_collision.
+  std::array<SphereCenters, 6> centers_B, centers_R;
+};
 
 struct FKResult {
   JointMatrix feet, leg_com;
@@ -36,6 +42,10 @@ class Kinematic {
   Rows3 ForwardKin(const Rows3& q) const;
   Vec3 ForwardKinKnee(double q1) const;
   Vec3 ForwardKinAnkle(const Eigen::Vector2d& q) const;
+  // Finite 6x3 or 6x4 angles (rad); q4 is ignored. Returns centers in m.
+  // Analytic four-sphere layout: thigh at knee joint, knee/extra ankle at
+  // segment midpoints, ankle at ankle joint. Does not read URDF collisions.
+  CollisionSpheresResult ForwardKinCollisionSpheres(const Eigen::MatrixXd& q) const;
   Vec3 Get_X_B3(const Vec3& q) const;
   Vec3 Get_Z_B3(const Vec3& q) const;
   Mat3 Jacobian(const Vec3& q) const;

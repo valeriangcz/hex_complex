@@ -11,6 +11,7 @@ from hex_kinematic.se3_utils import transform_from_xyzw, transform_to_xyzw
 from .actuation import update_adhesion_forces
 from .config import BackendConfig
 from .loader import load_isaacgym
+from .sensors import world_adhesion_vectors
 from .types import ActuatorCommand, InitialState, RobotState
 
 
@@ -32,6 +33,9 @@ class IsaacGymBackend:
         self._run_elapsed = 0.0
         self._last_state = None
         self._viewer = None
+        self._follow_camera = None
+        self._follow_camera_frame = None
+        self._next_camera_time = 0.0
         self._reference_path_points = None
         if initial_state is not None and not isinstance(initial_state, InitialState):
             initial_state = InitialState(**initial_state)
@@ -48,6 +52,8 @@ class IsaacGymBackend:
             self._create_sim(compute_device_id, use_gpu)
             self._add_map()
             self._create_robot()
+            if self.config.follow_camera_enabled:
+                self._create_follow_camera()
             self.gym.prepare_sim(self.sim)
             self._acquire_tensors()
             if initial_state is not None:
@@ -85,7 +91,9 @@ class IsaacGymBackend:
         params.physx.contact_offset = 0.01
         params.physx.max_depenetration_velocity = 1.0
         params.physx.bounce_threshold_velocity = 0.2
-        graphics_device_id = -1 if self.headless else compute_device_id
+        graphics_device_id = (
+            compute_device_id if not self.headless or self.config.follow_camera_enabled else -1
+        )
         self.sim = self.gym.create_sim(
             compute_device_id,
             graphics_device_id,
@@ -135,7 +143,9 @@ class IsaacGymBackend:
         options.linear_damping = 0.0
         options.max_angular_velocity = 1000.0
         options.max_linear_velocity = 1000.0
-        options.armature = 0.01
+        # Set joint-space armature per DOF without inflating every link's inertia.
+        options.armature = 0.0
+        options.use_physx_armature = True
         options.thickness = 0.01
         options.disable_gravity = False
 
@@ -148,7 +158,7 @@ class IsaacGymBackend:
         self.num_bodies = self.gym.get_asset_rigid_body_count(asset)
         self.dof_names = tuple(self.gym.get_asset_dof_names(asset))
         self.body_names = tuple(self.gym.get_asset_rigid_body_names(asset))
-        if self.num_dofs != 7 * self.num_legs or self.num_bodies != 1 + 9 * self.num_legs:
+        if self.num_dofs != 7 * self.num_legs or self.num_bodies != 1 + 10 * self.num_legs:
             raise ValueError(
                 "magnetic asset has unexpected DOF/body counts, got {} and {}".format(
                     self.num_dofs, self.num_bodies
@@ -193,6 +203,10 @@ class IsaacGymBackend:
         dof_props["driveMode"].fill(self.gymapi.DOF_MODE_EFFORT)
         dof_props["stiffness"].fill(0.0)
         dof_props["damping"].fill(0.0)
+        dof_props["armature"].fill(0.001)
+        dof_props["armature"][self.motor_indices_np] = 0.01
+        servo_indices = self.command_indices_np.reshape(self.num_legs, 4)[:, 3]
+        dof_props["effort"][servo_indices] = 2.0  # Foot torque is clamped to +/-2 N*m.
         self.gym.set_actor_dof_properties(self.env, self.actor, dof_props)
         self.torque_limits_np = np.asarray(dof_props["effort"], dtype=np.float32).copy()
         if self._creation_initial_state is not None:
@@ -219,7 +233,7 @@ class IsaacGymBackend:
             if joint in MOTOR_JOINT_NAMES:
                 kp[index], kd[index] = 60.0, 1.0
             elif joint == "foot":
-                kp[index], kd[index] = 20.0, 0.3
+                kp[index], kd[index] = 25.0, 0.8
             elif joint in ("ball1", "ball2", "suck"):
                 kp[index], kd[index] = 0.5, 0.1
             else:
@@ -310,12 +324,7 @@ class IsaacGymBackend:
             self.gymapi.Vec3(0.05, 0.05, 0.05),
             self.gymapi.Vec3(0.0, -2.0**-0.5, 2.0**-0.5),
         )
-        if self._creation_initial_state is None:
-            target = np.array((2.5, 3.4, 0.48), dtype=np.float64)
-            camera = np.array((2.5, 4.2, 0.6), dtype=np.float64)
-        else:
-            target = self._creation_initial_state.W_T_R[:3, 3]
-            camera = target + np.asarray(self.config.camera_offset,dtype=np.float64)
+        camera, target = self._camera_view(self.config.camera_offset)
         self.gym.viewer_camera_look_at(
             self._viewer,
             None,
@@ -323,16 +332,38 @@ class IsaacGymBackend:
             self.gymapi.Vec3(*target),
         )
         self._rebuild_viewer_lines()
-        if self.config.camera_follow_robot:
-            self._update_follow_camera()
 
-    def _update_follow_camera(self):
-        # 跟随实测机身位置，偏移保持世界系方向，不随爬墙姿态滚转。
-        target = self.root_states[0,:3].detach().cpu().numpy()
-        camera = target + np.asarray(self.config.camera_offset,dtype=np.float64)
+    def _camera_view(self, offset_R):
+        """Camera position from an R-frame offset, looking at the R origin."""
+        root = self.root_states[0].detach().cpu().numpy()
+        W_T_R = transform_from_xyzw(root[:3], root[3:7])
+        target = W_T_R[:3, 3]
+        return target + W_T_R[:3, :3] @ np.asarray(offset_R, dtype=float), target
+
+    def _update_viewer_camera(self):
+        camera, target = self._camera_view(self.config.camera_offset)
         self.gym.viewer_camera_look_at(
             self._viewer,None,self.gymapi.Vec3(*camera),self.gymapi.Vec3(*target)
         )
+
+    def _create_follow_camera(self):
+        props = self.gymapi.CameraProperties()
+        props.width = self.config.follow_camera_width
+        props.height = self.config.follow_camera_height
+        props.horizontal_fov = float(self.config.follow_camera_horizontal_fov)
+        props.near_plane = 0.01
+        props.far_plane = 100.0
+        self._follow_camera = self.gym.create_camera_sensor(self.env, props)
+        if self._follow_camera < 0:
+            self._follow_camera = None
+            raise RuntimeError("failed to create Isaac Gym follow camera (check graphics device)")
+
+    def take_follow_camera_frame(self):
+        """Consume the latest ``(sim_time, RGB uint8 image)`` or return None."""
+        self._require_open()
+        frame = self._follow_camera_frame
+        self._follow_camera_frame = None
+        return frame
 
     def _refresh(self):
         self.gym.refresh_actor_root_state_tensor(self.sim)
@@ -447,7 +478,10 @@ class IsaacGymBackend:
         self.rb_forces[0, self.magnetic_indices.reshape(-1), 2] = self.torch.as_tensor(
             initial_z.reshape(-1), dtype=self.rb_forces.dtype, device=self.device)
         self.previous_contacts[:] = False
+        self._last_adhesion_world = np.zeros((self.num_legs, 3))
         self._run_elapsed = 0.0
+        self._follow_camera_frame = None
+        self._next_camera_time = self._sim_time + self.config.control_dt
         # GPU setters are applied by the next simulate(). Refreshing here can
         # overwrite the reset buffers with the previous physics state.
         self._last_state = self._read_state()
@@ -495,7 +529,7 @@ class IsaacGymBackend:
         motor_kd = torch.as_tensor(command.motor_kd.reshape(-1), dtype=torch.float32, device=self.device)
         motor_velocity = torch.as_tensor(command.motor_velocity.reshape(-1), dtype=torch.float32, device=self.device)
         servo_indices = self.command_indices.view(self.num_legs, 4)[:, 3]
-        for _ in range(self.config.decimation):
+        for substep in range(self.config.decimation):
             q = self.dof_states[0, :, 0]
             q_dot = self.dof_states[0, :, 1]
             torque = self.kp * (self.q_des_full - q) - self.kd * q_dot
@@ -509,6 +543,13 @@ class IsaacGymBackend:
             self.gym.set_dof_actuation_force_tensor(
                 self.sim, self.gymtorch.unwrap_tensor(torque)
             )
+            if substep == self.config.decimation-1:
+                # Capture the actual application orientation, before simulate().
+                self.gym.refresh_rigid_body_state_tensor(self.sim)
+                magnetic_ids = self.magnetic_indices.reshape(-1)
+                local = applied_forces[0, magnetic_ids].detach().cpu().numpy().reshape(self.num_legs, 3, 3)
+                orientation = self.rigid_body_states[0, magnetic_ids, 3:7].detach().cpu().numpy().reshape(self.num_legs, 3, 4)
+                self._last_adhesion_world = world_adhesion_vectors(local, orientation)
             self.gym.apply_rigid_body_force_at_pos_tensors(
                 self.sim,
                 self.gymtorch.unwrap_tensor(applied_forces),
@@ -524,7 +565,7 @@ class IsaacGymBackend:
         self._sim_time += self.config.control_dt
         self._run_elapsed += self.config.control_dt
         self._refresh()
-        self._draw_viewer()
+        self._render_graphics()
         self._last_state = self._read_state()
         return self._last_state
 
@@ -539,6 +580,11 @@ class IsaacGymBackend:
         ].detach().cpu().numpy().reshape(self.num_legs, 3)
         adhesion_force = np.abs(magnetic_z.sum(axis=1))
         contact = self.contact_forces[0, self.foot_indices].detach().cpu().numpy()
+        magnetic_ids = self.magnetic_indices.reshape(-1)
+        magnetic_world = self._last_adhesion_world
+        # Sum the suck/toe/empty contact bodies once; preserve the old toe-only
+        # contact_forces channel used by the attachment controller.
+        foot_contacts = self.contact_forces[0, magnetic_ids].detach().cpu().numpy().reshape(self.num_legs, 3, 3).sum(axis=1)
         return RobotState(
             sim_time=self._sim_time,
             run_elapsed=self._run_elapsed,
@@ -548,6 +594,8 @@ class IsaacGymBackend:
             q_torque=q_torque,
             adhesion_force=adhesion_force,
             contact_forces=contact,
+            adhesion_vectors_world=magnetic_world,
+            foot_contact_forces_world=foot_contacts,
             linear_velocity=root[7:10],
             angular_velocity=root[10:13],
         )
@@ -561,15 +609,41 @@ class IsaacGymBackend:
         self._last_state = self._read_state()
         return self._last_state
 
-    def _draw_viewer(self):
-        if self._viewer is None:
+    def _render_graphics(self):
+        camera_due = (self._follow_camera is not None
+                      and self._sim_time + 1e-9 >= self._next_camera_time)
+        if self._viewer is None and not camera_due:
             return
-        if self.gym.query_viewer_has_closed(self._viewer):
-            raise RuntimeError("Isaac Gym viewer was closed")
-        if self.config.camera_follow_robot:
-            self._update_follow_camera()
+        if self._viewer is not None:
+            if self.gym.query_viewer_has_closed(self._viewer):
+                raise RuntimeError("Isaac Gym viewer was closed")
+            if self.config.camera_follow_robot:
+                self._update_viewer_camera()
+        if camera_due:
+            camera, target = self._camera_view(self.config.follow_camera_offset)
+            # Z-up look-at keeps the image upright in the world while the
+            # position offset follows the robot's complete rotation.
+            self.gym.set_camera_location(
+                self._follow_camera, self.env,
+                self.gymapi.Vec3(*camera), self.gymapi.Vec3(*target),
+            )
         self.gym.step_graphics(self.sim)
-        self.gym.draw_viewer(self._viewer, self.sim, True)
+        if camera_due:
+            self.gym.render_all_camera_sensors(self.sim)
+            rgba = self.gym.get_camera_image(
+                self.sim, self.env, self._follow_camera, self.gymapi.IMAGE_COLOR,
+            )
+            rgba = np.asarray(rgba, dtype=np.uint8).reshape(
+                self.config.follow_camera_height, self.config.follow_camera_width, 4,
+            )
+            self._follow_camera_frame = (self._sim_time, rgba[:, :, :3].copy())
+            period = 1.0 / self.config.follow_camera_fps
+            intervals = max(1, int(np.floor(
+                (self._sim_time - self._next_camera_time + 1e-9) / period
+            )) + 1)
+            self._next_camera_time += intervals * period
+        if self._viewer is not None:
+            self.gym.draw_viewer(self._viewer, self.sim, True)
 
     def _require_open(self):
         if self._closed or self.sim is None:
@@ -579,6 +653,10 @@ class IsaacGymBackend:
         if self._closed:
             return
         if getattr(self, "gym", None) is not None:
+            if self._follow_camera is not None and self.sim is not None:
+                self.gym.destroy_camera_sensor(self.sim, self.env, self._follow_camera)
+                self._follow_camera = None
+            self._follow_camera_frame = None
             if self._viewer is not None:
                 self.gym.destroy_viewer(self._viewer)
                 self._viewer = None

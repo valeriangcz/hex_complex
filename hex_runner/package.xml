@@ -24,5 +24,8 @@
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>roslaunch</exec_depend>
   <exec_depend>hex_isaacgym</exec_depend>
+  <exec_depend>rqt_image_view</exec_depend>
+  <exec_depend>ffmpeg</exec_depend>
+  <!-- xwininfo/xprop require Ubuntu x11-utils (no upstream rosdep key); see README. -->
   <test_depend>sensor_msgs</test_depend>
 </package>

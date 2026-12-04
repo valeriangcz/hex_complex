@@ -90,18 +90,20 @@ class FeasibilityRenderer:
         )
         self.robot_renderer.render(state.robot_voxels, W_T_R, leg_voxel_stride)
 
-        body_points, _ = state._BodyEnvironmentDistances(W_T_R)
-        body_mask = np.asarray(body_mask, dtype=bool)
-        if body_mask.shape != (len(body_points),):
-            raise ValueError("body clearance mask must match body surface samples")
-        self.result_layer.points(
-            "body_clear", body_points[body_mask], color="deepskyblue",
-            point_size=11, opacity=0.85,
-        )
-        self.result_layer.points(
-            "body_collision", body_points[~body_mask], color="darkred",
-            point_size=15, opacity=1.0,
-        )
+        #渲染身体进入碰撞体的部分，注释掉
+        # body_points, _ = state._BodyEnvironmentDistances(W_T_R)
+        # body_mask = np.asarray(body_mask, dtype=bool)
+        # if body_mask.shape != (len(body_points),):
+        #     raise ValueError("body clearance mask must match body surface samples")
+        # self.result_layer.points(
+        #     "body_clear", body_points[body_mask], color="deepskyblue",
+        #     point_size=11, opacity=0.85,
+        # )
+        # self.result_layer.points(
+        #     "body_collision", body_points[~body_mask], color="darkred",
+        #     point_size=15, opacity=1.0,
+        # )
+        
         candidates = point_map.landing_points[np.asarray(landing_idx, dtype=np.int64)]
         leg_names = state.robot_voxels.leg_voxels._leg_names
         for index, color in enumerate(LEG_COLORS):

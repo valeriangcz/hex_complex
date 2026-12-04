@@ -94,6 +94,8 @@ class RobotState:
     contact_forces: np.ndarray
     linear_velocity: np.ndarray = None
     angular_velocity: np.ndarray = None
+    adhesion_vectors_world: np.ndarray = None
+    foot_contact_forces_world: np.ndarray = None
 
     def __post_init__(self):
         for name in ("linear_velocity", "angular_velocity"):
@@ -110,3 +112,7 @@ class RobotState:
         object.__setattr__(self, "q_torque", _finite_array(self.q_torque, (n, 3), "q_torque"))
         object.__setattr__(self, "adhesion_force", _finite_array(self.adhesion_force, (n,), "adhesion_force"))
         object.__setattr__(self, "contact_forces", _finite_array(self.contact_forces, (n, 3), "contact_forces"))
+        for name in ("adhesion_vectors_world", "foot_contact_forces_world"):
+            value = getattr(self, name)
+            if value is not None:
+                object.__setattr__(self, name, _finite_array(value, (n, 3), name))

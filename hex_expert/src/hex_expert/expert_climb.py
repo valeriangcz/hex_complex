@@ -286,10 +286,14 @@ class ExpertClimb:
         confirmed_attached = attached > self.magnetic_attach_above
         confirmed_released = attached < self.magnetic_release_below
         landed = self._ContactDetection(q_cur, q_torque)
-        # Start stance from the measured touchdown, not the deeper press target.
+        if self.operating_mode == 'ground':
+            landed |= confirmed_attached & (~self.gaits)
         self._foot_target_leg[landed] = self.B_e_cur.T[landed]
-        # self.gaits[landed|confirmed_attached] = True
         self.gaits[landed] = True
+
+
+
+        # self.gaits[landed] = True
         self.adhesions[:] = self.gaits
         next_targets = self._ComputeFootTargets(command)
 
@@ -312,6 +316,10 @@ class ExpertClimb:
         if np.all(swing | (workspace & clearance)):
             self._foot_target_leg[self.gaits, :2] = next_targets[self.gaits, :2]
 
+        if self.operating_mode == 'suspended':
+            if self.gaits.all():
+                confirmed_attached.fill(1)
+                confirmed_released.fill(1)
         #为了便于调试，在没有电磁铁反馈的时候，直接设置吸附和释放为真
         # if self.gaits.all():
         #     confirmed_attached.fill(1)
@@ -348,7 +356,7 @@ class ExpertClimb:
         next_leg = self.kin._R2B(next_R.T, indices).T
         feet = self._foot_target_leg
         # A reached target is not proof that the measured foot has lifted.
-        self._swing_reached |= self._foot_target_leg[:,2] >= self._swing_start_leg[:, 2] - 0.005
+        self._swing_reached |= self.B_e_cur[2,:] >= self._swing_start_leg[:, 2] - 0.005
         returning = ~self._swing_reached & ~self.gaits
         speed_z = min(1.2, max(np.linalg.norm(command[:2]) * 1.5, abs(command[2]) * 1.2))
         # Keep a nonzero approach rate: the old zero lower bound trapped

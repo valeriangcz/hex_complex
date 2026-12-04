@@ -1,0 +1,21 @@
+workspace_root: ../../..
+source_mesh: src/map_robot_voxles/resources/maps/tower_block.STL
+point_map_file: data/maps/tower_block/tower_block_point_map.npz
+env_cache_file: data/maps/tower_block/env_voxels.npz
+manifest_file: data/maps/tower_block/manifest.json
+env_voxel_scale: 1.0 #设置比较大的值，避免占用过多，后期不使用ESDF，但是流程中有加载代码，这样改动最小
+point_map:
+  voxel_size: 0.02
+  suction_diameter: 0.04
+  normal_radius: 0.04
+  plane_error_threshold: 100000.0
+  edge_normal_angle_threshold: 0.7853981633974483
+  boundary_angle_gap_threshold: 2.0943951023931953
+  source_scale: 1.0 #1.0表示原来尺寸是m，0.001表示原来尺寸是mm
+  mesh_min_thickness: 0.01 #null表示自动检测；正数表示指定最小厚度，单位m（例如0.003表示3mm）
+  surface_sample_spacing: 0.01
+  mesh_query_device: cuda:0
+  mesh_query_batch_size: 65536
+  suction_to_foot_offset: 0.03
+  verbose: true
+

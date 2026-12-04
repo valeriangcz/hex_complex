@@ -1029,9 +1029,10 @@ class PostProcess:
         T123=self.Geodesic(T12,T23,u)
         return self.Geodesic(T012,T123,u)
 
-    def WriteJson(self,json_file:str,sample_grid:TrajectorySampleGrid|None=None)->Path:
+    def WriteJson(self,json_file:str,sample_grid:TrajectorySampleGrid|None=None,ignore_valid=False)->Path:
         """
         将优化后的分段三次 SE(3) Bezier 路径写入可视化 JSON 格式。
+        如果ignore_valid，那么有效与否都会写入
 
         输出格式与 ``SE3_path/example_se3_path.json`` 一致，包含路标点、
         按距离重采样并保存真实时间戳的稠密轨迹，以及每段的控制点和持续时间。
@@ -1043,10 +1044,11 @@ class PostProcess:
             raise RuntimeError("Bezier segment times do not match the control poses")
         # Never export a curve based solely on an optimizer's older fixed grid.
         sample_grid = self._BuildTrajectorySampleGrid(self.se3_ctrl_poses)
-        valid,diagnostics = self._ValidateTrajectory(self.se3_ctrl_poses,sample_grid)
-        if not valid:
-            raise RuntimeError(f"Refusing to export an invalid Bezier trajectory: {diagnostics}")
-
+        if not ignore_valid:
+            valid,diagnostics = self._ValidateTrajectory(self.se3_ctrl_poses,sample_grid)
+            if not valid:
+                raise RuntimeError(f"Refusing to export an invalid Bezier trajectory: {diagnostics}")
+        
         def PoseBlock(poses:Sequence[SE3])->dict:
             translations = []
             angles = []

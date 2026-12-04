@@ -8,5 +8,6 @@
   <buildtool_depend>catkin</buildtool_depend>
   <depend>hex_kinematic</depend>
   <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-tqdm</exec_depend>
   <export/>
 </package>

@@ -28,29 +28,38 @@ from .se3_animation_vis import (
 # ======================== 用户配置 ========================
 PATH_DIR = package_resource("hex_se3", "data/trajectories")
 PATH_FILE = [
-    PATH_DIR / "feasibility_teleop_demo_20261105_220311.json",
-    # PATH_DIR / "optimized_cma_es_torch_path_20261105_183455_665425.json"
-    # PATH_DIR / "shortcut_initial_se3_path_20261105_173348.json",
+    # PATH_DIR / "feasibility_teleop_demo_20261105_220311.json",
+    # PATH_DIR/"shortcut_initial_se3_path_20261118_150538.json",
+    # PATH_DIR/"shortcut_initial_se3_path_20261105_173348.json",
+    PATH_DIR / "optimized_cma_es_torch_path_20261118_191401_619695.json",
+    # PATH_DIR / "teleop_demo_20261105_120503.json",
 ]
 # POSE_SOURCE = (["teleop"], ["waypoints", "dense_poses"])
 # POSE_SOURCE = (["teleop"], ["waypoints"])
-POSE_SOURCE = (["teleop"],)
-# POSE_INDICES = ([[]],)  # 0-based；每条路径的两个列表均为空时不显示机器人
+POSE_SOURCE = (["dense_poses"],)
+# POSE_SOURCE = (["dense_poses"],["dense_poses"])
+# POSE_INDICES = ([['waypoints']],)  # 0-based；每条路径的两个列表均为空时不显示机器人
 # POSE_INDICES = ([[0,10,40,62,78,100]],)  # 0-based；每个来源对应索引列表，[] 跳过该来源
-POSE_INDICES = ([[0,1,2,3,4]],)  # 0-based；每个来源对应索引列表，[] 跳过该来源
-
+# POSE_INDICES = ([[0,300,700,930,1700,2000]],)  # 0-based；每个来源对应索引列表，[] 跳过该来源
+POSE_INDICES = ([[0,300,700,930,1150,1600,2000]],)  # 0-based；每个来源对应索引列表，[] 跳过该来源
+# POSE_INDICES = ([[]])
 # 以下样式支持单值（全部路径共用）或列表（按路径对应）；RGB 颜色用元组。
-PATH_POINT_SIZE = 8.0
-PATH_FRAME_SIZE = 0.20
-PATH_LINE_COLOR = "yellow"
-PATH_LINE_WIDTH = 20.0
+PATH_POINT_SIZE = 12.0
+PATH_FRAME_SIZE = 0.2
+# 参考当代设计的青绿／紫色调；与 simulation_res_analysis.path_colors 保持一致。
+# 当前 PATH_FILE 顺序为 Initial、Optimized。
+# PATH_LINE_COLOR = ["#6252A0", "#007F86"]
+PATH_LINE_COLOR = "#007F86"
+PATH_LINE_WIDTH = 5.0
 
+# 以下开关支持 bool（全部路径共用）或 list[bool]（与 PATH_FILE 顺序一致）。
+# 地图和环境点云为共享图层：任一路径启用时显示一次。
 SHOW_MAP = True
 SHOW_ENV_POINTS = True
 SHOW_ENV_LANDINGS = True
 SHOW_ENV_NONLANDINGS = True
-SHOW_PATH = False
-SHOW_AXES = False  # 显示各路径全部关键点坐标系，与机器人位姿选择无关
+SHOW_PATH = True
+SHOW_AXES =True  # 显示各路径全部关键点坐标系，与机器人位姿选择无关
 SHOW_LABELS = False
 MAP_STL = DEFAULT_MAP_STL  # 应与 HexState 所加载的环境一致
 MAP_OPACITY = 0.08
@@ -107,6 +116,17 @@ def _positive(value: Any, name: str) -> float:
     if not np.isfinite(result) or result <= 0:
         raise ValueError(f"{name}: expected a positive finite number")
     return result
+
+
+def _visibility_flags(count: int) -> dict[str, list[bool]]:
+    flags = {}
+    for name in ("SHOW_MAP", "SHOW_ENV_POINTS", "SHOW_ENV_LANDINGS",
+                 "SHOW_ENV_NONLANDINGS", "SHOW_PATH", "SHOW_AXES", "SHOW_LABELS"):
+        values = _per_path(globals()[name], count, name)
+        if any(not isinstance(value, bool) for value in values):
+            raise ValueError(f"{name}: expected a bool or a list of {count} bools")
+        flags[name] = values
+    return flags
 
 
 def load_paths() -> tuple[StaticPath, ...]:
@@ -198,13 +218,13 @@ class SE3StaticVisualizer:
                                   render_points_as_spheres=True,
                                   reset_camera=False, render=False, **style)
 
-    def _frame(self, name: str, pose: SE3, size: float) -> None:
-        if SHOW_AXES:
+    def _frame(self, name: str, pose: SE3, size: float, visible: bool) -> None:
+        if visible:
             self.plotter.add_mesh(SE3PathVisualizer._coordinate_frame(size, pose),
                                   name=name, scalars="rgb", rgb=True)
 
-    def _labels(self, name: str, poses: list[SE3], labels: list[str]) -> None:
-        if SHOW_LABELS and poses:
+    def _labels(self, name: str, poses: list[SE3], labels: list[str], visible: bool) -> None:
+        if visible and poses:
             self.plotter.add_point_labels(
                 np.asarray([pose.t for pose in poses]), labels, name=name,
                 font_size=14, text_color="black", point_size=0,
@@ -231,23 +251,23 @@ class SE3StaticVisualizer:
             self._camera_text_actor.SetText(3, text)
         # 相机交互会触发重绘；此处不主动 render，避免回调递归。
 
-    def _add_environment(self) -> None:
-        if SHOW_MAP:
+    def _add_environment(self, visibility: dict[str, list[bool]]) -> None:
+        if any(visibility["SHOW_MAP"]):
             self.plotter.add_mesh(pv.read(str(MAP_STL)), name="environment",
                                   color="lightgray", opacity=MAP_OPACITY,
                                   show_edges=True, edge_color="silver",
                                   reset_camera=False, render=False)
-        if SHOW_ENV_POINTS:
+        if any(visibility["SHOW_ENV_POINTS"]):
             raw = getattr(self.pointmap, "_raw_points", None)
             self._cloud("environment_points", np.asarray(
                 np.empty((0, 3)) if raw is None else raw),
                 color="lightgray", point_size=ENV_POINT_SIZE, opacity=ENV_OPACITY)
-        if SHOW_ENV_LANDINGS:
+        if any(visibility["SHOW_ENV_LANDINGS"]):
             self._cloud("environment_landings",
                         np.asarray(self.pointmap.landing_points[::ENV_LANDING_STRIDE]),
                         color="tomato", point_size=ENV_LANDING_POINT_SIZE,
                         opacity=ENV_LANDING_OPACITY)
-        if SHOW_ENV_NONLANDINGS:
+        if any(visibility["SHOW_ENV_NONLANDINGS"]):
             self._cloud("environment_nonlandings",
                         np.asarray(self.pointmap.points[self.pointmap.landing_count:]),
                         color="black", point_size=ENV_NONLANDING_POINT_SIZE,
@@ -286,6 +306,7 @@ class SE3StaticVisualizer:
     def build_scene(self, off_screen: bool = False) -> pv.Plotter:
         """构建并返回场景；调用者负责 show() 或 close()。"""
         _validate_scene_config()
+        visibility = _visibility_flags(len(self.paths))
         self.status_lines = []
         self._camera_text_actor = None
         self.plotter = pv.Plotter(off_screen=off_screen, window_size=WINDOW_SIZE)
@@ -295,37 +316,41 @@ class SE3StaticVisualizer:
                 left="rotate", control_left="pan", shift_left="spin",
                 right="pan", control_right="pan", shift_right="pan",
             )
-            self._add_environment()
+            self._add_environment(visibility)
             for number, path in enumerate(self.paths):
                 prefix = f"path_{number}"
                 markers = path.sources[path.marker_source]
-                if SHOW_PATH:
+                if visibility["SHOW_PATH"][number]:
                     points = np.asarray([pose.t for pose in path.line_poses])
                     if len(points) > 1:
                         self.plotter.add_mesh(pv.lines_from_points(points, close=False),
                                               name=f"{prefix}_line", color=path.line_color,
-                                              line_width=path.line_width)
+                                              line_width=path.line_width, lighting=False)
                     self._cloud(f"{prefix}_points", points, color=path.line_color,
-                                point_size=path.point_size)
+                                point_size=path.point_size, lighting=False)
                     self._cloud(f"{prefix}_markers", np.asarray([p.t for p in markers]),
-                                color=path.line_color, point_size=path.point_size)
+                                color=path.line_color, point_size=path.point_size,
+                                lighting=False)
                 for index, pose in enumerate(markers):
                     self._frame(f"{prefix}_{path.marker_source}_{index}_frame",
-                                pose, path.frame_size)
+                                pose, path.frame_size, visibility["SHOW_AXES"][number])
                 marker_labels = [f"P{number}/{path.marker_source}/{i}"
                                  for i in range(len(markers))]
-                self._labels(f"{prefix}_marker_labels", list(markers), marker_labels)
+                self._labels(f"{prefix}_marker_labels", list(markers), marker_labels,
+                             visibility["SHOW_LABELS"][number])
                 selected_poses, selected_labels = [], []
                 for source, index in path.selections:
                     pose = path.sources[source][index]
                     name = f"{prefix}_{source}_{index}"
                     self._add_robot(name, pose)
                     if source != path.marker_source:
-                        self._frame(f"{name}_frame", pose, path.frame_size)
+                        self._frame(f"{name}_frame", pose, path.frame_size,
+                                    visibility["SHOW_AXES"][number])
                     if source != path.marker_source:
                         selected_poses.append(pose)
                         selected_labels.append(f"P{number}/{source}/{index}")
-                self._labels(f"{prefix}_selected_labels", selected_poses, selected_labels)
+                self._labels(f"{prefix}_selected_labels", selected_poses, selected_labels,
+                             visibility["SHOW_LABELS"][number])
             if self.status_lines:
                 self.plotter.add_text("\n".join(self.status_lines), position="upper_left",
                                       font_size=9, color="black", name="status")

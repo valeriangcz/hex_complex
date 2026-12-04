@@ -2,7 +2,7 @@
 
 修改下方配置后运行：python -m hex_expert.swing_traj_vis
 起终点与曲线均在选中腿的局部 B 系下表达，长度单位 m。
-显示半透明可行体素点云、初始/优化样条、控制点及起终点法向，不求逆解。
+显示半透明可行/内部不可行体素点云、初始/优化样条、控制点及起终点法向，不求逆解。
 优化使用曲线平滑度、B 系工作空间距离场及长方体障碍物净空惩罚。
 """
 from __future__ import annotations
@@ -14,8 +14,9 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 from scipy.interpolate import BSpline
-from scipy.ndimage import map_coordinates
+from scipy.ndimage import label, map_coordinates
 from scipy.optimize import minimize
+from scipy.spatial import ConvexHull, Delaunay, QhullError
 
 from map_robot_voxles.resources import package_resource
 from map_robot_voxles import Voxels
@@ -81,12 +82,18 @@ WORKSPACE_VOXEL_SCALE = 0.01
 
 
 WINDOW_SIZE = (1000, 800)
+SHOW_TEXT_LABELS = False  # True 显示左上角状态文字和右下角图例，False 隐藏
 SHOW_FEASIBLE_VOXELS = True
 # VOXEL_COLOR = "lightcoral"
 color_list=["red","purple","blue","yellow","gray","cyan"]
 VOXEL_COLOR = color_list[0]
 VOXEL_OPACITY = 0.06  # 完整体素点云，透明度越小越便于观察内部曲线
 VOXEL_POINT_SIZE = 30.0
+SHOW_INNER_INFEASIBLE = True  # 独立显示凸包内靠近原点的不可行连通区域
+INNER_INFEASIBLE_COLOR = "green"
+INNER_INFEASIBLE_OPACITY = 0.3
+INNER_INFEASIBLE_POINT_SIZE = 30.0
+INNER_INFEASIBLE_MIN_PATCH_POINTS = 4  # 每个水平切片内的小连通块至少包含的点数
 SWING_SAMPLE_COUNT = 301
 LEG_NAMES = ("LB", "LF", "LM", "RB", "RF", "RM")
 # ==========================================================
@@ -257,13 +264,49 @@ def build_obstacles(leg: LegConfig) -> tuple[BoxObstacle, ...]:
     return tuple(obstacles)
 
 
-def load_feasible_points(voxels: Voxels, leg: int) -> np.ndarray:
-    """将选中腿任一 IK 分支可行的体素中心作为 B 系点云。"""
+def load_feasible_mask(voxels: Voxels, leg: int) -> np.ndarray:
+    """选中腿任一 IK 分支可行即视为可行，索引顺序与体素中心一致。"""
     with np.load(WORKSPACE_CACHE) as cache:
         feasible = cache["robot_reachable_legs"][..., leg].any(axis=1)
     if feasible.shape != (voxels.grid_size,):
         raise ValueError("feasible voxels and workspace grid have different sizes")
+    return feasible
+
+
+def load_feasible_points(voxels: Voxels, leg: int) -> np.ndarray:
+    """将选中腿任一 IK 分支可行的体素中心作为 B 系点云。"""
+    feasible = load_feasible_mask(voxels, leg)
     return voxels.center[feasible]
+
+
+def inner_infeasible_mask(voxels: Voxels, feasible: np.ndarray) -> np.ndarray:
+    """凸包内的不可行体素中，取距 B 系原点最近的六邻域连通分量。
+
+    原点附近空区与外部连通，用凸包截断其开口；不填充外侧零散凹陷。
+    再按水平切片过滤小连通块，去除与主体通过细点链相连的散点。
+    """
+    mask = np.zeros(voxels.grid_size, dtype=bool)
+    points = voxels.center[feasible]
+    if len(points) < 4 or feasible.all():
+        return mask
+    try:
+        hull = ConvexHull(points)
+        envelope = Delaunay(points[hull.vertices])
+        mask[~feasible] = envelope.find_simplex(voxels.center[~feasible]) >= 0
+    except QhullError:
+        return np.zeros_like(mask)
+    if not mask.any():
+        return mask
+    components, _ = label(mask.reshape(tuple(voxels.grid_shape)))
+    candidates = np.flatnonzero(mask)
+    nearest = candidates[np.argmin(np.linalg.norm(voxels.center[candidates], axis=1))]
+    region = components == components.ravel()[nearest]
+    for z in range(region.shape[2]):
+        patches, _ = label(region[:, :, z])
+        sizes = np.bincount(patches.ravel())
+        sizes[0] = 0
+        region[:, :, z] = (sizes >= INNER_INFEASIBLE_MIN_PATCH_POINTS)[patches]
+    return region.ravel()
 
 
 def normal_spline(start, end, start_normal, end_normal, variables) -> BSpline:
@@ -402,8 +445,13 @@ class SwingTrajectoryVisualizer:
         self.swing_leg = load_config()
         self.obstacles = build_obstacles(self.swing_leg)
         workspace = load_workspace(self.swing_leg.index)
-        self.feasible_points = (load_feasible_points(workspace[0], self.swing_leg.index)
+        voxels = workspace[0]
+        feasible = (load_feasible_mask(voxels, self.swing_leg.index)
+                    if SHOW_FEASIBLE_VOXELS or SHOW_INNER_INFEASIBLE else None)
+        self.feasible_points = (voxels.center[feasible]
                                 if SHOW_FEASIBLE_VOXELS else np.empty((0, 3)))
+        self.inner_infeasible_points = (voxels.center[inner_infeasible_mask(voxels, feasible)]
+                                        if SHOW_INNER_INFEASIBLE else np.empty((0, 3)))
         self.swings = tuple(optimize_swing(swing, workspace, self.obstacles) for swing in self.swing_leg.swings)
 
     def build_scene(self, off_screen=False) -> pv.Plotter:
@@ -435,6 +483,12 @@ class SwingTrajectoryVisualizer:
             plot.add_mesh(pv.PolyData(self.feasible_points), name="feasible_voxels",
                           style="points", color=VOXEL_COLOR, opacity=VOXEL_OPACITY,
                           point_size=VOXEL_POINT_SIZE, render_points_as_spheres=True)
+        if len(self.inner_infeasible_points):
+            plot.add_mesh(pv.PolyData(self.inner_infeasible_points), name="inner_infeasible",
+                          style="points", render_points_as_spheres=True,
+                          color=INNER_INFEASIBLE_COLOR, opacity=INNER_INFEASIBLE_OPACITY,
+                          point_size=INNER_INFEASIBLE_POINT_SIZE,
+                          label="Inner infeasible region")
         u = np.linspace(0, 1, SWING_SAMPLE_COUNT)
         status = [f"B frame | leg {leg.index} {LEG_NAMES[leg.index]}"]
         for number, (config, result) in enumerate(zip(leg.swings, self.swings), start=1):
@@ -453,8 +507,9 @@ class SwingTrajectoryVisualizer:
                 + obstacle_distance_text(result)
                 + f"Converged: {result.success} | {result.message}"
             )
-        plot.add_text("\n".join(status), position="upper_left", font_size=10, color="black")
-        plot.add_legend(bcolor="white", loc="lower right")
+        if SHOW_TEXT_LABELS:
+            plot.add_text("\n".join(status), position="upper_left", font_size=10, color="black")
+            plot.add_legend(bcolor="white", loc="lower right")
 
 
 def main(argv=None):

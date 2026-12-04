@@ -4,13 +4,46 @@
 
 ```yaml
 viewer:
-  follow_robot: true
-  camera_offset: [0.9, 1.0, 0.6]
+  follow_robot: false
+  camera_offset: [0.3, -1.2, -0.1]
+follow_camera:
+  enabled: true
+  camera_offset: [0.3, -1.2, -0.1]
+  width: 640
+  height: 480
+  fps: 25
+  horizontal_fov: 75.0  # 度
 ```
 
-`follow_robot: true` 时，每帧注视机器人机身位置，相机保持上述世界坐标系偏移（单位 m），
-不跟随机身姿态旋转。设为 `false` 时仅初始化视角，之后可用鼠标自由调整。
-修改 YAML 后重启仿真生效。省略此配置默认不跟随，headless 模式不创建相机。
+两个 `camera_offset` 均定义在机器人 **R 系**下（单位 m），世界位置为
+`p_W + R_WR @ camera_offset`，注视点为 R 原点。旧配置中的 viewer 偏移也改为按 R 系解释。
+`viewer.follow_robot: false` 时仅初始化视角，之后可用鼠标自由调整全景；设为 `true` 时持续跟随。
+两个相机使用世界 Z 轴作为上方向，偏移方向随机器人旋转，画面不跟随机身滚转。
+
+`follow_camera` 是独立相机，图像发布到 `/hex/sim/follow_camera/image_raw`，类型为
+`sensor_msgs/Image`、编码为 `rgb8`。`fps` 按仿真时间调度，实际显示帧率受仿真速度限制，
+且最高为控制频率。图像只展示场景，不包含 viewer 中通过 lines API 绘制的参考路径。
+complex 配置默认以 640×480、25 FPS 启用，省略 `follow_camera` 时默认关闭。
+
+窗口由 launch 中的 `show_camera` 参数控制，ROS 仿真节点只负责发布图像。
+`hex_runner sim.launch mode:=complex` 默认打开独立 `rqt_image_view` 窗口，其他模式默认关闭；
+`hex_isaacgym backend.launch` 默认关闭，可显式传入 `show_camera:=true`。
+窗口由 roslaunch 管理，关闭窗口不停止仿真，也不自动重启。它可以先于图像发布启动并等待话题。
+窗口使用 Qt 布局，可拖动边框调整大小，图像按比例适配窗口；显示缩放不改变 YAML 中设置的相机输出分辨率。
+工具栏的 Original zoom（原始比例）按钮需保持关闭，开启时会将图像显示区域固定为原始像素大小。
+`headless:=true` 时不创建 viewer，也不打开图像窗口，但启用的相机仍会渲染并发布图像，
+因此仍需可用的图形设备。窗口开关与 YAML 的 `follow_camera.enabled` 独立，查看画面需启用相机。
+原 YAML 中的 `show_window` 已移除，修改 YAML 后重启仿真生效。启动示例：
+
+```bash
+roslaunch hex_runner sim.launch mode:=complex show_camera:=true
+roslaunch hex_runner sim.launch mode:=complex show_camera:=false
+# 或按需手动查看已发布的图像：
+rosrun rqt_image_view rqt_image_view /hex/sim/follow_camera/image_raw
+# 或在 RViz 中添加 Image 面板，选择同一话题。
+```
+
+仅查看图像无需 CameraInfo 或 TF；当前不发布相机标定和相机 TF。
 
 独立的单机器人 Isaac Gym 设备后端，不包含专家、路径执行或闭环协调器。
 专家和操作入口已迁往 hex_runner，不保留 expert_sim/expert_climb 等旧入口。
@@ -39,11 +72,18 @@ MIT 使用消息的 kp/kd、位置、速度、前馈，扭矩受 URDF 限制。
 IMU 输出 world 中姿态、body 系角速度和扣除重力后转换至 body 的比力；
 reset 后首帧线加速度不可用，协方差首项为-1。完整位姿 frame_id=world，根链为body。
 
-config/plane.yaml、complex_surface4.yaml 仅包含物理参数。
-初态唯一来源为 runner 生成的 `to_sim_info.yaml`，默认位于 hex_runner/config 下。
+`robot_urdf` 只在 `hex_runner/config/<模式>.yaml` 中配置；普通版、彩色版或四足模型都从这里选择。
+runner 将解析后的 URDF 路径写入 `to_sim_info.yaml`，仿真从同一份文件读取模型、初态和参考路径。
+后端 YAML（`plane.yaml`、`quad_plane.yaml`、`complex_surface4.yaml`）只配置物理和渲染参数，
+不再包含 `asset.robot_urdf`；旧的重复字段会报错提示迁移，需从自定义后端 YAML 中删除。
+`to_sim_info.yaml` 默认位于 hex_runner/config 下，由 runner 自动生成，不应手动维护。
 组合 sim.launch 先创建 Expert 并生成文件，再启动后端。独立启动前先运行 runner 生成文件。
 后端直接读取 YAML，不解析 runner 配置、不求逆解、不创建 Expert 或规划 voxel。
 文件不存在、YAML 解析失败或必要字段缺失时报错退出，不等待文件、不使用默认初态。
+切换 URDF 后重新启动 runner 和仿真即可；reset 会校验当前文件中的 URDF 与已加载模型一致，
+更换模型需重启仿真，不能仅通过 reset 热切换。
+直接使用 Python 库时，可构造 `BackendConfig(robot_urdf=路径, ...)`，或通过
+`BackendConfig.from_yaml(后端配置, overrides={"robot_urdf": 路径})` 显式传入模型。
 参考路径也从文件读取，不再订阅 `/hex/reference_path`。
 `/hex/sim/reset` (std_srvs/Trigger) 在物理循环恢复初态并清空执行器和传感器历史，
 时间保持递增。操作顺序：暂停步态（complex 用 pause，climb 发零速度）→ 完成 runner reset 的文件更新 → sim reset → 等反馈后恢复控制。

@@ -6,10 +6,35 @@
   <arg name="to_sim_info" default="$(find hex_runner)/config/to_sim_info.yaml"/>
   <arg name="device" default="cpu"/>
   <arg name="headless" default="false"/>
+  <arg name="show_camera" default="$(eval arg('mode') == 'complex')"/>
+  <arg name="record_windows" default="$(arg show_camera)"/>
+  <arg name="recording_fps" default="50"/>
+  <arg name="recording_threads" default="0"/>
+  <arg name="viewer_video_size" default="3840x2160"/>
+  <arg name="camera_video_size" default="1280x960"/>
+  <arg name="recording_dir" default=""/>
+  <arg name="viewer_window_id" default="0x7000009"/>
+  <arg name="camera_window_id" default="0x680000a"/>
   <arg name="publish_clock" default="false"/>
   <arg name="data_root" default=""/>
   <arg name="output_dir" default=""/>
   <param if="$(arg publish_clock)" name="/use_sim_time" value="true"/>
   <node pkg="hex_runner" type="sim_launcher.py" name="hex_sim_launcher" output="screen" required="true"
         args="--runner-config '$(arg runner_config)' --implementation $(arg implementation) --backend-config '$(arg backend_config)' --to-sim-info '$(arg to_sim_info)' --device '$(arg device)' --headless $(arg headless) --publish-clock $(arg publish_clock) --data-root '$(arg data_root)' --output-dir '$(arg output_dir)'"/>
+  <group unless="$(arg headless)">
+    <node if="$(arg record_windows)" pkg="hex_runner" type="window_recorder_node.py"
+          name="hex_window_recorder" output="screen" required="false">
+      <param name="runner_config" value="$(arg runner_config)"/>
+      <param name="data_root" value="$(arg data_root)"/>
+      <param name="recording_dir" value="$(arg recording_dir)"/>
+      <param name="fps" value="$(arg recording_fps)"/>
+      <param name="encoding_threads" type="int" value="$(arg recording_threads)"/>
+      <param name="viewer_video_size" type="str" value="$(arg viewer_video_size)"/>
+      <param name="camera_video_size" type="str" value="$(arg camera_video_size)"/>
+      <param name="viewer_window_id" type="str" value="$(arg viewer_window_id)"/>
+      <param name="camera_window_id" type="str" value="$(arg camera_window_id)"/>
+    </node>
+    <node if="$(arg show_camera)" pkg="rqt_image_view" type="rqt_image_view" name="hex_follow_camera_view"
+          args="/hex/sim/follow_camera/image_raw" output="screen" required="false"/>
+  </group>
 </launch>

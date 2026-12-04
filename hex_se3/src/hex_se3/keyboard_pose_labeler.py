@@ -461,6 +461,7 @@ class KeyboardPoseLabeler:
 
     def _print_status(self, reason: str, valid_text: str):
         """打印一行紧凑状态，避免把大 mask 刷到终端。"""
+        # Extrinsic XYZ = Rz(yaw) @ Ry(pitch) @ Rx(roll), as in initial_pose.
         rpy_deg = Rotation.from_matrix(self.state.W_T_R.R).as_euler("xyz", degrees=True)
         pos = self.state.W_T_R.t
         mode = "LABEL" if self.state.label_mode else "INIT"
@@ -468,7 +469,7 @@ class KeyboardPoseLabeler:
         print(
             f"[{mode}:{reason}] "
             f"pose: x={pos[0]:.3f}, y={pos[1]:.3f}, z={pos[2]:.3f}, "
-            f"rpy=({rpy_deg[0]:.1f}, {rpy_deg[1]:.1f}, {rpy_deg[2]:.1f}), "
+            f"rpy_deg=({rpy_deg[0]:.1f}, {rpy_deg[1]:.1f}, {rpy_deg[2]:.1f}), "
             f"valid={valid_text}, legs={eval_info.get('leg_counts')}, "
             f"score={float(eval_info.get('score', -100.0)):.2f}"
         )

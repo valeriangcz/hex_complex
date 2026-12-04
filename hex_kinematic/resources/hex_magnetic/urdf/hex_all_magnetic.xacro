@@ -53,7 +53,7 @@
         <!-- 以下是和碰撞检查接近，采用球体近似的 -->
         <origin xyz="0.072 0 0" rpy="0 0 0"/>
         <geometry>
-          <sphere radius="0.0265"/>
+          <sphere radius="0.038"/>
         </geometry>      
       </collision>
     </link>
@@ -90,12 +90,12 @@
           <color rgba="0.89804 0.91765 0.92941 1" />
         </material>
       </visual>
-      <!-- <collision>
+      <collision>
         <origin xyz="0.065 0 0" rpy="0 0 0" />
         <geometry>
-          <box size="0.06 0.026 0.08" />
+          <sphere radius="0.028" />
         </geometry>
-      </collision> -->
+      </collision>
     </link>
     <joint name="j_${prefix}_knee" type="revolute">
       <origin xyz="0.072 0 0" rpy="1.5707963267949 0 0" />
@@ -129,7 +129,7 @@
         <!-- 以下是和碰撞检查接近，采用球体近似的 -->
         <origin xyz="0 0 0" rpy="0 0 0"/>
         <geometry>
-          <sphere radius="0.0265"/>
+          <sphere radius="0.038"/>
         </geometry>
       </collision>
     </link>
@@ -140,6 +140,21 @@
       <axis xyz="0 0 1" />
       <limit lower="${-pi*5.0/6.0}" upper="${pi*11.0/12.0}" effort="27" velocity="5" />
     </joint>
+
+    <link name="l_${prefix}_ankle_collision">
+      <collision>
+        <origin xyz="0.085 0 0" rpy="0 0 0" />
+        <geometry>
+          <sphere radius="0.024" />
+        </geometry>
+      </collision>
+    </link>
+    
+    <joint name="j_${prefix}_ankle_collision" type="fixed">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <parent link="l_${prefix}_ankle" />
+      <child link="l_${prefix}_ankle_collision" />
+    </joint>    
 
     <link name="l_${prefix}_foot">
       <inertial>
@@ -304,7 +319,7 @@
         <!-- 以下是和碰撞检查接近，采用球体近似的 -->
         <origin xyz="0.072 0 0" rpy="0 0 0"/>
         <geometry>
-          <sphere radius="0.0265"/>
+          <sphere radius="0.038"/>
         </geometry>      
       </collision>
     </link>
@@ -339,12 +354,12 @@
           <color rgba="0.89804 0.91765 0.92941 1" />
         </material>
       </visual>
-      <!-- <collision>
+      <collision>
         <origin xyz="0.065 0 0" rpy="0 0 0" />
         <geometry>
-          <box size="0.06 0.026 0.08" />
+          <sphere radius="0.028" />
         </geometry>
-      </collision> -->
+      </collision>
     </link>
     <joint name="j_${prefix}_knee" type="revolute">
       <origin xyz="0.072 0 0" rpy="1.5707963267949 0 0" />
@@ -378,7 +393,7 @@
         <!-- 以下是和碰撞检查接近，采用球体近似的 -->
         <origin xyz="0 0 0" rpy="0 0 0"/>
         <geometry>
-          <sphere radius="0.0265"/>
+          <sphere radius="0.038"/>
         </geometry>        
       </collision>
       
@@ -389,6 +404,21 @@
       <child link="l_${prefix}_ankle" />
       <axis xyz="0 0 1" />
       <limit lower="${-pi*5.0/6.0}" upper="${pi*11.0/12.0}" effort="27" velocity="5" />
+    </joint>
+
+    <link name="l_${prefix}_ankle_collision">
+      <collision>
+        <origin xyz="0.085 0 0" rpy="0 0 0" />
+        <geometry>
+          <sphere radius="0.024" />
+        </geometry>
+      </collision>
+    </link>
+
+    <joint name="j_${prefix}_ankle_collision" type="fixed">
+      <origin xyz="0 0 0" rpy="0 0 0" />
+      <parent link="l_${prefix}_ankle" />
+      <child link="l_${prefix}_ankle_collision" />
     </joint>
 
     <link name="l_${prefix}_foot">
@@ -479,9 +509,9 @@
         </material>
       </visual>
       <collision>
-        <origin xyz="0 0 0.014" rpy="0 0 0" />
+        <origin xyz="0 0 0.0195" rpy="0 0 0" />
         <geometry>
-          <cylinder length="0.012" radius="0.02" />
+          <cylinder length="0.02" radius="0.02" />
         </geometry>
       </collision>
     </link>

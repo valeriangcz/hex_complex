@@ -12,6 +12,38 @@ from map_robot_voxles import HexState
 from scipy.interpolate import BSpline
 from scipy.optimize import minimize
 from pathlib import Path
+from functools import wraps
+import time
+
+
+def record_planning(kind):
+    """Observe actual planner calls without changing control results or exceptions."""
+    def decorate(function):
+        @wraps(function)
+        def measured(self, *args, **kwargs):
+            if not getattr(self, "record_planning", False):
+                return function(self, *args, **kwargs)
+            if kind == "stance":
+                self.body_plan_id += 1
+            self.planning_event_id += 1
+            event = dict(id=self.planning_event_id, kind=kind,
+                         body_plan_id=self.body_plan_id,
+                         legs=(self.gaits if kind == "stance" else ~self.gaits).copy(),
+                         started_ns=time.monotonic_ns(), success=False, error="")
+            try:
+                result = function(self, *args, **kwargs)
+                failures = getattr(self, "_last_swing_planning_failures", {}) if kind == "swing" else {}
+                event.update(success=not bool(failures), error=str(failures) if failures else "")
+                return result
+            except Exception as exc:
+                event["error"] = type(exc).__name__ + ": " + str(exc)
+                raise
+            finally:
+                event["finished_ns"] = time.monotonic_ns()
+                event["duration_s"] = (event["finished_ns"]-event["started_ns"])*1e-9
+                self.planning_events.append(event)
+        return measured
+    return decorate
 
 def se3_vee(Xi:np.ndarray):
     rho = Xi[:3,3]
@@ -27,7 +59,8 @@ class ExpertComplex:
                  control_dt=0.01,v_max=0.08,w_max=0.2,stance_maxmove_t=0.2,stance_maxmove_w=0.4,
                  magnetic_attach_above=0.85,magnetic_release_below=0.05, *, groups, stance_group,
                  robot_urdf=None,resources=None,initial_pose=None,ik_branch=None,magnetic=None,
-                 motor_torque_limits=27.0,initial_waypoint_index=None,landing_cost_weights=None):
+                 motor_torque_limits=27.0,initial_waypoint_index=None,landing_cost_weights=None,
+                 env_voxel_scale=0.01):
         # self.body_offset_x = 0.1
         # self.body_offset_y = 0.22
         # self.body_shape=np.zeros((3,6))
@@ -36,9 +69,16 @@ class ExpertComplex:
         # self.body_shape[1,[0,3]] = -self.body_offset_y
         # self.body_shape[1,[1,4]] = self.body_offset_y
 
+        self.record_planning = False
+        self.planning_events = []
+        self.planning_event_id = 0
+        self.body_plan_id = 0
+        self.W_landing_n = np.full((3,6),np.nan)
+        self.W_support_n = np.full((3,6),np.nan)
         self.singularity_threshold = singularity_threshold
-        self.landing_cost_weights = dict(xb3=1.0,plane=2.0,boundary=1.0,force=1.0,distance=0.2,
+        self.landing_cost_weights = dict(xb3=1.0,plane=2.0,boundary=1.0,force=1.0,distance=0.4,
                                          neighbor_end=1.0,neighbor_ankle=1.0)
+        self.swing_min_time = 1.0
         if landing_cost_weights is not None:
             if set(landing_cost_weights)-set(self.landing_cost_weights):
                 raise ValueError("unknown landing_cost_weights key")
@@ -59,7 +99,15 @@ class ExpertComplex:
         if kinematic is None:
             kinematic = Kinematic(urdf_path=robot_urdf)
         if hex_state is None:
-            hex_state = HexState(kinematic,**{name: resources[name] for name in (
+            try:
+                if isinstance(env_voxel_scale, (bool, np.bool_)):
+                    raise ValueError
+                env_voxel_scale = float(env_voxel_scale)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("env_voxel_scale must be a finite positive number in meters") from exc
+            if not np.isfinite(env_voxel_scale) or env_voxel_scale <= 0:
+                raise ValueError("env_voxel_scale must be a finite positive number in meters")
+            hex_state = HexState(kinematic,env_voxel_scale=env_voxel_scale,**{name: resources[name] for name in (
                 "robot_cache_dir","point_map_file","env_cache_file","body_leg_mesh","body_env_mesh")})
         if not isinstance(kinematic,Kinematic):
             raise TypeError("kinematic must be hex_kinematic.Kinematic")
@@ -302,6 +350,8 @@ class ExpertComplex:
         self.B_e_cur.fill(0.0)
         self.landing_point.fill(0.0)
         self.W_landing_points.fill(0.0)
+        self.W_landing_n.fill(np.nan)
+        self.W_support_n.fill(np.nan)
 
         self.q_des[:] = q_init
         fk = self.kin.ForwardKinAll(q_init)
@@ -360,6 +410,8 @@ class ExpertComplex:
         self.B_e_cur.fill(0.0)
         self.landing_point.fill(0.0)
         self.W_landing_points.fill(0.0)
+        self.W_landing_n.fill(np.nan)
+        self.W_support_n.fill(np.nan)
 
         _,landing_idx,body_free,leg_feasi = self.hex_state.RobotFeasiCheck(pose)
         if not body_free.all():
@@ -396,6 +448,8 @@ class ExpertComplex:
             normal = self.kin.RVectorToLeg(
                 R_normals[best][:,None],leg_index
             ).ravel()
+            self.W_landing_n[:,leg_index] = point_map.normals[candidates[best]]
+            self.W_support_n[:,leg_index] = self.W_landing_n[:,leg_index]
             self.B_landing_n[:,leg_index] = normal
             self.B_support_n[:,leg_index] = normal
             # 沿环境法向偏移 1 mm，避免初始足端穿入接触面。
@@ -443,9 +497,9 @@ class ExpertComplex:
         self.GaitPlanning(cur_se3,q_motor,q_torque,attached) #更新步态，更新B_e_des_traj
         self.GetJointAngles(q_motor)# 根据当前角度和期望执行的B_e_des计算目标角度
         self._ComputeQuasiStaticTauFF(cur_se3,q_motor,fk_result["R_com"],attached)
-        return self.q_des.copy(), self.tau_ff.copy(), self.adhesions.copy(), ~self.gaits.copy()
+        # return self.q_des.copy(), self.tau_ff.copy(), self.adhesions.copy(), ~self.gaits.copy()
         #return 的最后一位标识哪些需要舵机势能，也就是siwng腿，测试使用所有的舵机都上势能
-        # return self.q_des.copy(), self.tau_ff.copy(), self.adhesions.copy(), np.ones((6,),dtype=np.bool_)
+        return self.q_des.copy(), self.tau_ff.copy(), self.adhesions.copy(), np.ones((6,),dtype=np.bool_)
 
     @staticmethod
     def _Skew(vector:np.ndarray)->np.ndarray:
@@ -578,7 +632,9 @@ class ExpertComplex:
         #判断swing当前轨迹索引，并进行接触检测
         # 只有摆动腿能触发新落地事件，已吸附的支撑腿必须保留正在执行的轨迹。
         swing_dones = (~self.gaits) & (self._ContactDetection(q_cur,q_torque) | confirmed_attached)
+        self.contact_count[swing_dones] = 0
         self.B_support_n[:,swing_dones] = self.B_landing_n[:,swing_dones]
+        self.W_support_n[:,swing_dones] = self.W_landing_n[:,swing_dones]
 
         #判断当前已经执行的轨迹长度
         execute_done_mask = self.q_traj_index == self.B_e_traj_len -1 
@@ -969,6 +1025,7 @@ class ExpertComplex:
         return contact_mask
     
     #循环一步一步计算支撑轨迹的算法
+    @record_planning("stance")
     def _SE3Interp_and_StanceCal(self,cur_se3:SE3):
         #从当前位姿（不一定在路径上）先插值到路径上，再沿着路径计算
         self._ClearTraj(self.gaits)
@@ -1006,6 +1063,7 @@ class ExpertComplex:
             self.B_e_traj[index] = np.column_stack(self.B_e_traj[index])
         self.B_e_traj_len[self.gaits] = len(self.interp_path_se3)
     
+    @record_planning("stance")
     def _SE3Follow_and_StanceCal(self,cur_se3:SE3):
         #这是加入已经计算好了支撑轨迹，正在执行中加入了新的支撑腿，只需要沿着原来插值好的继续计算就行
         #重要假设：新加入的stance腿在旧的stance到达极限之前依旧可行
@@ -1112,6 +1170,7 @@ class ExpertComplex:
         return interp_path_se3, path_se3
 
     #足端位置空间中的轨迹优化
+    @record_planning("swing")
     def _SwingTrajCal(self,cur_se3:SE3,target_se3:SE3,debug_mode=False,debug_inputs=None):
         """
         输入target_se3，按照足端空间中的分段B样条逻辑计算摆动腿轨迹。 cur_se3是为了计算start_point的抬脚点位姿
@@ -1149,7 +1208,7 @@ class ExpertComplex:
             length = 0.0
             for i in range(len(points)-1):
                 length += np.linalg.norm(points[i+1]-points[i])
-            return max(length/(self.v_max*0.4),self.dt)
+            return max(length/(self.v_max*0.8),self.dt)
 
         def _SampleSplines(splines:List[BSpline],Times:np.ndarray,dt:float,segment_branches:np.ndarray,cal_acc=True,return_meta=False):
             B_points = []
@@ -1191,15 +1250,15 @@ class ExpertComplex:
             start_q3_branch = int(self.q3_branches[leg_index])
             start_normal = self.B_support_n[:,leg_index]
             landing_normal = self.B_landing_n[:,leg_index]
-            raise_point,raise_dist_init = self.hex_state.FarestPoints(start_point,start_normal,cur_se3,leg_index,distance=0.1)
-            down_point, down_dist_init = self.hex_state.FarestPoints(landing_point,landing_normal,target_se3,leg_index,distance=0.1)
+            raise_point,raise_dist_init = self.hex_state.FarestPoints(start_point,start_normal,cur_se3,leg_index,distance=0.08)
+            down_point, down_dist_init = self.hex_state.FarestPoints(landing_point,landing_normal,target_se3,leg_index,distance=0.08)
             # raise_point = start_point + start_normal*0.06
             # down_point = landing_point + landing_normal*0.06
             # raise_dist_init = 0.06
             # down_dist_init = 0.06
             terminal_point,_ = self.hex_state.FarestPoints(landing_point,-landing_normal,target_se3,leg_index,ignore_end=True)
-            raise_dist_min = min(0.04,float(raise_dist_init))
-            down_dist_min = min(0.04,float(down_dist_init))
+            raise_dist_min = min(0.02,float(raise_dist_init))
+            down_dist_min = min(0.02,float(down_dist_init))
             self.landing_point[:,leg_index] = landing_point
             change_branch = start_q3_branch != landing_q3_branch
             pass_singular = start_point[0]*landing_point[0] <= 0
@@ -1410,7 +1469,7 @@ class ExpertComplex:
             #采用初始条件，观察轨迹
             # splines,Times,segment_branches = _BuildSplines(initial_conditions)
             #根据 stance 的长度,stance结束时，swing也到达landing point
-            self._swing_t = np.clip(len(self.interp_path_se3)*self.dt,a_min=2.5,a_max=None)
+            self._swing_t = np.clip(len(self.interp_path_se3)*self.dt,a_min=self.swing_min_time,a_max=None)
             Times = Times*(self._swing_t/np.sum(Times))
             
             spline_points,_,spline_branch_indices,spline_meta = _SampleSplines(
@@ -1549,7 +1608,7 @@ class ExpertComplex:
                 _RecordFailure(leg_index,"no feasible landing candidates")
                 continue
             previous = {name: getattr(self,name)[:,leg_index].copy() for name in (
-                "landing_point","B_landing_n","W_landing_points")}
+                "landing_point","B_landing_n","W_landing_points","W_landing_n")}
             try:
                 landing_q3_branch = int(branches[leg_index])
                 #3,N
@@ -1571,6 +1630,7 @@ class ExpertComplex:
                 landing_normal = R_normal.copy()
                 if leg_index < 3:
                     landing_normal[:2] *= -1
+                self.W_landing_n[:,leg_index] = self.hex_state.env_pointsmap_voxels.normals[chosen_lp_idx[landing_idx]]
                 self.B_landing_n[:,leg_index] = landing_normal
                 #放入世界系下的目标落脚点
                 self.W_landing_points[:,leg_index] = (target_se3 * R_points[:,landing_idx]).squeeze(1)
@@ -1620,19 +1680,21 @@ class ExpertComplex:
         if smooth_cost is None:
             smooth_cost = self.trapezoid(np.sum(acc_u_scaled**2,axis=0),u)
             
-        # R_points = self.kin._B2R(B_points,leg_index)
+        R_points = self.kin._B2R(B_points,leg_index)
         # #计算R point在世界系下的位置，需要预估R系与世界系的相对位置关系 在gait planning中，swing和stance是同时出发的
-        # B_time_steps = np.clip(np.arange(B_points.shape[1]),a_min=0,a_max=len(self.interp_path_T)-1)
+        B_time_steps = np.clip(np.arange(B_points.shape[1]),a_min=0,a_max=len(self.interp_path_T)-1)
         #M,4,4 4,M -> M,4        
-        # W_points = np.einsum("mij,im->mj",
-        #                      self.interp_path_T[B_time_steps],
-        #                      np.vstack([R_points,np.ones((R_points.shape[1]))]))[:,:3]
+        W_points = np.einsum("mij,jm->mi",
+                             self.interp_path_T[B_time_steps],
+                             np.vstack([R_points,np.ones((R_points.shape[1]))]))[:,:3]
               
-        #计算身体碰撞与环境碰撞ESDF代价
-        # env_esdf = self._QueryESDFTrilinear(W_points,
-        #                                     self.hex_state.env_pointsmap_voxels.voxels,
-        #                                     self.hex_state.env_pointsmap_voxels.env_esdf)
-        # env_collision_cost = np.square(np.clip(0.06-env_esdf,a_min=0,a_max=None)).sum()
+        # 10 近邻均距用于软避障，最近点的朝外法向用于额外惩罚局部穿透。
+        # 分开计罚，避免给非零的表面近邻均距乘符号而在表面处产生跳变。
+        env_distance,env_signed_distance = self._QueryEnvironmentDistances(W_points)
+        env_collision_cost = (
+            np.square(np.clip(0.1-env_distance,a_min=0,a_max=None)).sum()
+            + np.square(np.clip(-env_signed_distance,a_min=0,a_max=None)).sum()
+        )
 
         #足部末端点与身体碰撞的惩罚等价于worksapce far cost 这里就不重复添加
         # body_esdf = self._QueryESDFTrilinear(R_points.T,
@@ -1669,10 +1731,36 @@ class ExpertComplex:
         #轨迹长度代价 长度代价效果很差导致曲线扭曲 光滑代价能达到同样的效果 这里取消
         # length_cost = np.linalg.norm(np.diff(B_points,axis=1),axis=0).sum()
         # print("smooth_cost={},workspace_far_cost={},env_collision_cost={}".format(smooth_cost,worksapce_far_cost,env_collision_cost))
-        cost = 0.3*smooth_cost + 0.2*worksapce_far_cost  #+ 0.2*env_collision_cost #+ankle_collision_cost
+        cost = 0.3*smooth_cost + 0.2*worksapce_far_cost  + 0.3*env_collision_cost #+ankle_collision_cost
         # cost = smooth_cost + 5.0*env_collision_cost #+ankle_collision_cost
 
         return cost                
+
+    def _QueryEnvironmentDistances(self,points:np.ndarray)->Tuple[np.ndarray,np.ndarray]:
+        """返回 10 近邻均距和最近表面点切平面的有符号距离（m）。
+
+        环境法向须朝向自由空间；负投影仅表示位于局部切平面内侧，
+        不能作为棱边、薄壁或多表面区域的精确实体内外判定。
+        """
+        points = np.asarray(points,dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 3 or not np.isfinite(points).all():
+            raise ValueError("points must be a finite array with shape (N,3)")
+        tree = self.hex_state.env_pointsmap_voxels._tree
+        if tree is None or tree.n == 0:
+            raise ValueError("swing environment distance requires a nonempty surface point map")
+        # 小地图只取已有点；用近邻序号列表让 k=1 时也保留 (N,k) 形状。
+        k = min(5,tree.n)
+        distances,indices = tree.query(points,k=list(range(1,k+1)))
+        nearest = indices[:,0]
+        point_map = self.hex_state.env_pointsmap_voxels
+        normals = np.asarray(point_map.normals[nearest],dtype=np.float64)
+        normal_lengths = np.linalg.norm(normals,axis=1)
+        if not np.isfinite(normals).all() or (normal_lengths<=1e-12).any():
+            raise ValueError("swing environment distance requires finite nonzero surface normals")
+        normals = normals/normal_lengths[:,None]
+        offsets = points-point_map.points[nearest]
+        signed_distances = np.einsum("ij,ij->i",offsets,normals)
+        return distances.mean(axis=1),signed_distances
 
     def _QueryESDFTrilinear(self,points:np.ndarray,voxels,esdf:np.ndarray)->np.ndarray:
         """在体素中心网格上对ESDF做三线性插值。"""

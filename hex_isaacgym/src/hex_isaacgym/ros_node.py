@@ -7,6 +7,7 @@ import numpy as np
 import rospy
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from geometry_msgs.msg import PoseStamped
+from sensor_msgs.msg import Image
 from std_msgs.msg import Float64MultiArray
 from rosgraph_msgs.msg import Clock
 from std_srvs.srv import Trigger, TriggerResponse
@@ -19,6 +20,9 @@ from .config import SimulationConfig
 from .types import ActuatorCommand
 from .backend import IsaacGymBackend
 from .sensors import attachment_ratio, gravity_direction_body
+
+
+FOLLOW_CAMERA_TOPIC = "/hex/sim/follow_camera/image_raw"
 
 
 class SimulationNode:
@@ -41,12 +45,28 @@ class SimulationNode:
         # self.joints_pub = rospy.Publisher("hex/joint_states", JointState, queue_size=1)
         self.diag_pub = rospy.Publisher("hex/sim/diagnostics", DiagnosticArray, queue_size=1)
         self.clock_pub = rospy.Publisher("/clock", Clock, queue_size=1) if publish_clock else None
+        self.camera_pub = (rospy.Publisher(FOLLOW_CAMERA_TOPIC, Image, queue_size=1)
+                           if config.backend.follow_camera_enabled else None)
         self.subscribers = [
             rospy.Subscriber("hex/motor/command", MultiLegCommand, self._motor, queue_size=1),
             rospy.Subscriber("hex/servo/command", servo_cmd, self._servo, queue_size=1),
             rospy.Subscriber("hex/magnetic/command", MagneticCmd, self._magnetic, queue_size=1)]
         self.reset_service = rospy.Service("hex/sim/reset", Trigger, self._reset)
         rospy.on_shutdown(self.backend.close)
+
+    def _publish_follow_camera(self, stamp):
+        if self.camera_pub is None:
+            return
+        frame = self.backend.take_follow_camera_frame()
+        if frame is None:
+            return
+        sim_time, rgb = frame
+        height, width = rgb.shape[:2]
+        message = Image(height=height, width=width, encoding="rgb8", is_bigendian=0,
+                        step=width * 3, data=rgb.tobytes())
+        message.header.stamp = rospy.Time.from_sec(sim_time) if self.clock_pub is not None else stamp
+        message.header.frame_id = "hex_follow_camera_optical"
+        self.camera_pub.publish(message)
 
     def _initial_command(self):
         return ActuatorCommand(self.config.initial_state.q.copy(), np.zeros((len(self.config.leg_names), 3)), self.config.magnets.copy(),
@@ -123,6 +143,7 @@ class SimulationNode:
         stamp = rospy.Time.from_sec(state.sim_time) if self.clock_pub is not None else rospy.Time.now()
         if self.clock_pub is not None:
             self.clock_pub.publish(Clock(clock=stamp))
+        self._publish_follow_camera(stamp)
         motor = MultiLegState(option=1)  # Simulator always uses torque control.
         motor.header.stamp = stamp
         write_valid(motor, self.config.leg_names, motor=True)
@@ -153,6 +174,13 @@ class SimulationNode:
         values = dict(sim_time=state.sim_time, run_elapsed=state.run_elapsed, reset_count=self.reset_count,
                       servo_enabled=command.servo_enabled.tolist(),
                       adhesion_force=state.adhesion_force.tolist(), contact_force_norm=np.linalg.norm(state.contact_forces, axis=1).tolist(),
+                      leg_names=list(self.config.leg_names),
+                      contact_force_world=state.foot_contact_forces_world.tolist(),
+                      adhesion_force_world=state.adhesion_vectors_world.tolist(),
+                      suction_force_max=self.config.backend.suction_force_max,
+                      static_friction=self.config.backend.static_friction,
+                      dynamic_friction=self.config.backend.dynamic_friction,
+                      robot_friction=self.config.backend.robot_friction,
                       motor_torque_max=float(np.abs(state.q_torque).max()),
                       servo_torque_max=float(self.backend.last_torques[self.backend.command_indices.view(len(self.config.leg_names), 4)[:, 3]].abs().max().item()))
         status.values = [KeyValue(key, json.dumps(value)) for key, value in values.items()]
@@ -192,4 +220,8 @@ def main():
         parser.error("wall-rate-hz must be finite and nonnegative")
     config = SimulationConfig.from_yaml(args.config, args.device or None, args.to_sim_info)
     rospy.init_node("hex_sim")
-    SimulationNode(config, args.headless, args.publish_clock, args.wall_rate_hz).spin()
+    node = SimulationNode(config, args.headless, args.publish_clock, args.wall_rate_hz)
+    try:
+        node.spin()
+    finally:
+        node.backend.close()

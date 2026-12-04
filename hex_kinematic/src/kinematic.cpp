@@ -98,6 +98,28 @@ Vec3 Kinematic::ForwardKinKnee(double q) const { return {l1*std::cos(q),l1*std::
 Vec3 Kinematic::ForwardKinAnkle(const Eigen::Vector2d& q) const {
   return {(l1+l2*std::cos(q[1]))*std::cos(q[0]),(l1+l2*std::cos(q[1]))*std::sin(q[0]),l2*std::sin(q[1])};
 }
+CollisionSpheresResult Kinematic::ForwardKinCollisionSpheres(const Eigen::MatrixXd& q) const {
+  if (q.rows()!=6 || (q.cols()!=3 && q.cols()!=4) || !q.allFinite())
+    throw std::invalid_argument("joints must be a finite array with shape (6, 3) or (6, 4)");
+  CollisionSpheresResult result;
+  for (int i=0;i<6;++i) {
+    const double c1=std::cos(q(i,0)),s1=std::sin(q(i,0));
+    const double c2=std::cos(q(i,1)),s2=std::sin(q(i,1));
+    const double c23=std::cos(q(i,1)+q(i,2)),s23=std::sin(q(i,1)+q(i,2));
+    const Vec3 knee(l1*c1,l1*s1,0);
+    const Vec3 knee_to_ankle(l2*c2*c1,l2*c2*s1,l2*s2);
+    const Vec3 ankle=knee+knee_to_ankle;
+    const Vec3 ankle_to_foot(l3*c23*c1,l3*c23*s1,l3*s23);
+    auto& centers=result.centers_B[i];
+    centers.row(0)=knee.transpose();
+    centers.row(1)=(knee+.5*knee_to_ankle).transpose();
+    centers.row(2)=ankle.transpose();
+    centers.row(3)=(ankle+.5*ankle_to_foot).transpose();
+    for (int j=0;j<4;++j)
+      result.centers_R[i].row(j)=B2R(centers.row(j).transpose(),i).transpose();
+  }
+  return result;
+}
 Vec3 Kinematic::Get_X_B3(const Vec3& q) const {
   return {std::cos(q[1]+q[2])*std::cos(q[0]),std::cos(q[1]+q[2])*std::sin(q[0]),std::sin(q[1]+q[2])};
 }

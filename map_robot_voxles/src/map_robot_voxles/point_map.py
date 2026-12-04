@@ -2,14 +2,18 @@
 # 筛选吸盘可落脚点，再把可落脚和非落脚表面分别降采样成在线查询地图。
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Optional, Tuple
 import warnings
 import os
+import sys
+import time
 
 import numpy as np
 import open3d as o3d
 from scipy.spatial import cKDTree
+from tqdm import tqdm
 
 @dataclass
 class LandingQuality:
@@ -36,17 +40,22 @@ class PointMap:
     点云处理降采样后为 self.points。
     self.points[:self.landing_count] 是可落脚点，后续点是非落脚表面点。
     self.landing_points 是可落脚点沿法向量向外偏移后的查询点。
+    mesh_min_thickness 单位为米；None 时自动检测 STL 最小厚度，正数时直接使用指定值。
+    verbose=True 时显示构建阶段、逐点进度和耗时。
+    mesh_query_device 控制 STL 法向朝向校验，默认 CPU，可显式选 cuda:0。
     """
+
+    _MESH_QUERY_BATCH_SIZE = 256
 
     def __init__(
         self,
         target_file: str,
         voxel_size: float = 0.02, #降采样后的点的平均间隔
         suction_diameter: float = 0.04, #吸盘直径
-        normal_radius: float = 0.04, #
-        plane_error_threshold: float = 100000.0, #设置一个较大的值，先不考虑平面误差
+        normal_radius: float = 0.02, #
+        plane_error_threshold: float = 0.005, #设置一个较大的值，先不考虑平面误差
         edge_buffer_distance: Optional[float] = None,
-        edge_normal_angle_threshold: float = np.deg2rad(45.0),
+        edge_normal_angle_threshold: float = np.deg2rad(2.0),
         boundary_angle_gap_threshold: float = np.deg2rad(120.0),
         source_scale: Optional[float] = None,
         surface_sample_spacing: float = 0.01, #对STL文件表面的采样间距，建议取比voxel_size更细一些
@@ -55,6 +64,9 @@ class PointMap:
         suction_to_foot_offset:float = 0.03, #吸盘末端到足端的距离，用于偏移landing_point 适用于hex_magnetic
         saved_file: Optional[str] = None,
         verbose: bool = False,
+        mesh_min_thickness: Optional[float] = None,
+        mesh_query_device: str = "cpu",
+        mesh_query_batch_size: Optional[int] = None,
     ):
         self.target_file = target_file
         self.file_type = self._InferFileType(target_file)
@@ -77,7 +89,37 @@ class PointMap:
         self.sensor_pose_file = sensor_pose_file
         self.normal_reference_points: Optional[np.ndarray] = None
         self.verbose = bool(verbose)
+        device = str(mesh_query_device)
+        if device == "cuda":
+            device = "cuda:0"
+        if device != "cpu" and not (
+            device.startswith("cuda:") and device[5:].isdigit()
+        ):
+            raise ValueError("mesh_query_device must be cpu or cuda:<nonnegative index>")
+        self.mesh_query_device = device
+        if mesh_query_batch_size is None:
+            mesh_query_batch_size = 256 if device == "cpu" else 65536
+        if (isinstance(mesh_query_batch_size, (bool, np.bool_))
+                or not isinstance(mesh_query_batch_size, (int, np.integer))
+                or mesh_query_batch_size <= 0):
+            raise ValueError("mesh_query_batch_size must be a positive integer")
+        self.mesh_query_batch_size = int(mesh_query_batch_size)
+        if device == "cpu":
+            # Switching a CUDA YAML back to CPU must not reuse a 65536-point
+            # Trimesh batch and recreate the original memory exhaustion.
+            self.mesh_query_batch_size = min(self.mesh_query_batch_size, self._MESH_QUERY_BATCH_SIZE)
+        self._mesh_query_backend = None
+        self._mesh_query_mesh = None
+        self.mesh_query_stats = {}
 
+        if mesh_min_thickness is not None:
+            try:
+                mesh_min_thickness = float(mesh_min_thickness)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("mesh_min_thickness must be None or a finite positive value in meters") from exc
+            if not np.isfinite(mesh_min_thickness) or mesh_min_thickness <= 0.0:
+                raise ValueError("mesh_min_thickness must be None or a finite positive value in meters")
+        self._configured_mesh_min_thickness = mesh_min_thickness
         self.mesh_is_watertight: Optional[bool] = None
         self.mesh_min_thickness: Optional[float] = None
         self.mesh_area: Optional[float] = None
@@ -115,6 +157,34 @@ class PointMap:
                 self.normal_reference_points = self._LoadNormalReferencePoints(sensor_pose_file)
             self._BuildFromRawFile(self.target_file)
             self._WriteSavedFile(self.saved_file)
+
+    def _Progress(self, description, total, unit="point", iterable=None):
+        return tqdm(
+            iterable=iterable, total=total, desc=description, unit=unit,
+            disable=not self.verbose, dynamic_ncols=True, mininterval=0.2,
+        )
+
+    @contextmanager
+    def _Stage(self, description):
+        """不可拆分的操作只显示开始、完成和耗时，不估算中间百分比。"""
+        with self._Progress(description, 1, unit="stage") as progress:
+            try:
+                yield
+            except Exception:
+                progress.set_postfix_str("failed")
+                raise
+            else:
+                progress.update(1)
+
+    def _Log(self, message):
+        if self.verbose:
+            tqdm.write(message, file=sys.stderr)
+
+    def _PointNeighborhoods(self, points, radius):
+        """保留原来的批量 KD 查询，同时允许进度按每个已处理点更新。"""
+        for start in range(0, len(points), 2048):
+            neighborhoods = self._raw_tree.query_ball_point(points[start:start + 2048], r=radius)
+            yield from enumerate(neighborhoods, start)
 
     def _InferFileType(self, target_file: str) -> str:
         if os.path.isdir(target_file):
@@ -185,23 +255,25 @@ class PointMap:
     def _FinalizeRawMapArrays(self):
         if self._raw_points is None:
             raise RuntimeError("raw points have not been loaded")
-        finite_mask = np.isfinite(self._raw_points).all(axis=1)
-        if self._raw_normals is not None:
-            finite_mask &= np.isfinite(self._raw_normals).all(axis=1)
-        if self._mesh_sample_normals is not None:
-            finite_mask &= np.isfinite(self._mesh_sample_normals).all(axis=1)
-        self._raw_points = self._raw_points[finite_mask].astype(np.float32)
-        if self._raw_normals is not None:
-            self._raw_normals = self._NormalizeRows(self._raw_normals[finite_mask].astype(np.float32))
-        if self._mesh_sample_normals is not None:
-            self._mesh_sample_normals = self._NormalizeRows(
-                self._mesh_sample_normals[finite_mask].astype(np.float32)
-            )
-        if self._raw_plane_error is not None:
-            self._raw_plane_error = self._raw_plane_error[finite_mask].astype(np.float32)
-        if self._raw_points.shape[0] == 0:
-            raise ValueError(f"source has no finite surface points: {self.target_file}")
-        self._raw_tree = cKDTree(self._raw_points)
+        with self._Stage("Clean raw points"):
+            finite_mask = np.isfinite(self._raw_points).all(axis=1)
+            if self._raw_normals is not None:
+                finite_mask &= np.isfinite(self._raw_normals).all(axis=1)
+            if self._mesh_sample_normals is not None:
+                finite_mask &= np.isfinite(self._mesh_sample_normals).all(axis=1)
+            self._raw_points = self._raw_points[finite_mask].astype(np.float32)
+            if self._raw_normals is not None:
+                self._raw_normals = self._NormalizeRows(self._raw_normals[finite_mask].astype(np.float32))
+            if self._mesh_sample_normals is not None:
+                self._mesh_sample_normals = self._NormalizeRows(
+                    self._mesh_sample_normals[finite_mask].astype(np.float32)
+                )
+            if self._raw_plane_error is not None:
+                self._raw_plane_error = self._raw_plane_error[finite_mask].astype(np.float32)
+            if self._raw_points.shape[0] == 0:
+                raise ValueError(f"source has no finite surface points: {self.target_file}")
+        with self._Stage(f"Build raw KDTree ({len(self._raw_points):,} points)"):
+            self._raw_tree = cKDTree(self._raw_points)
         self.points = self._raw_points
         self.normals = np.zeros_like(self.points) if self._raw_normals is None else self._raw_normals
         if self._raw_normals is None:
@@ -218,14 +290,16 @@ class PointMap:
         #为了避免机器人在边界位置超出point map边缘，将最低和最高边界扩展机器人最外侧包络面 _bounds 3,2
         self._bounds[:,0] -= 0.54
         self._bounds[:,1] += 0.54
-        print(self._bounds)
+        self._Log(f"Point map bounds: {self._bounds}")
 
     def _NormalizeRows(self, values: np.ndarray) -> np.ndarray:
         norm = np.linalg.norm(values, axis=1, keepdims=True)
         return values / np.maximum(norm, 1e-12)
 
     def _LoadRawCloudFile(self, target_file: str):
-        self._raw_points = self._ReadCloud(target_file)
+        with self._Stage("Read point cloud"):
+            self._raw_points = self._ReadCloud(target_file)
+        self._Log(f"Loaded cloud: {len(self._raw_points):,} points")
         if self.source_scale is None:
             extent = np.ptp(self._raw_points, axis=0)
             self.source_scale = 0.001 if float(np.max(extent)) > 50.0 else 1.0
@@ -238,9 +312,8 @@ class PointMap:
             import trimesh
         except ImportError as exc:
             raise ImportError("PointMap requires trimesh to read and sample STL files.") from exc
-        if self.verbose:
-            print("Sampling from STL file and calculating the norm~")
-        mesh = trimesh.load_mesh(target_file, force="mesh")
+        with self._Stage("STL: read mesh"):
+            mesh = trimesh.load_mesh(target_file, force="mesh")
         if isinstance(mesh, trimesh.Scene):
             if len(mesh.geometry) != 1:
                 raise ValueError("PointMap only supports one STL mesh; scene contains multiple geometries.")
@@ -254,12 +327,20 @@ class PointMap:
         if float(self.source_scale) != 1.0:
             mesh.apply_scale(float(self.source_scale))
 
-        self._RepairMeshForSampling(mesh)
-        self.mesh_is_watertight = bool(mesh.is_watertight)
-        if not self.mesh_is_watertight:
-            raise ValueError("STL mesh must be watertight to orient normals outward reliably.")
+        with self._Stage("STL: repair and validate mesh"):
+            self._RepairMeshForSampling(mesh)
+            self.mesh_is_watertight = bool(mesh.is_watertight)
+            if not self.mesh_is_watertight:
+                raise ValueError("STL mesh must be watertight to orient normals outward reliably.")
         self.mesh_area = float(mesh.area)
-        self.mesh_min_thickness = self._ComputeMeshMinThickness(mesh)
+        self._PrepareMeshQuery(mesh)
+        self.mesh_min_thickness = (
+            self._ComputeMeshMinThickness(mesh)
+            if self._configured_mesh_min_thickness is None
+            else self._configured_mesh_min_thickness
+        )
+        if self._configured_mesh_min_thickness is not None:
+            self._Log(f"STL: use configured thickness {self.mesh_min_thickness:g} m; skip thickness detection")
         self._source_mesh = mesh
         
         points, normals = self._SampleMeshSurface(mesh, self.surface_sample_spacing)
@@ -299,22 +380,26 @@ class PointMap:
         spacing = max(float(spacing), 1e-4)
         #面积/voxel区域面积=采样数量
         target_count = max(int(np.ceil(float(mesh.area) / (spacing * spacing))), 1)
+        self._Log(f"STL surface: area={float(mesh.area):.6g} m^2, spacing={spacing:g} m, target={target_count:,} points")
         points = None
         face_idx = None
         try:
-            points, face_idx = trimesh.sample.sample_surface_even(
-                mesh,
-                count=target_count,
-                radius=spacing * 0.5,
-            )
+            with self._Stage(f"STL: even sampling (target {target_count:,} points)"):
+                points, face_idx = trimesh.sample.sample_surface_even(
+                    mesh,
+                    count=target_count,
+                    radius=spacing * 0.5,
+                )
         except Exception as exc:
             warnings.warn(f"sample_surface_even failed, fallback to random surface sampling: {exc}")
 
         if points is None or len(points) < max(1, int(target_count * 0.3)):
             oversample = target_count * 3
-            points, face_idx = trimesh.sample.sample_surface(mesh, count=oversample)
+            with self._Stage(f"STL: fallback sampling ({oversample:,} candidates)"):
+                points, face_idx = trimesh.sample.sample_surface(mesh, count=oversample)
             points, face_idx = self._VoxelUniqueSurfaceSamples(points, face_idx, spacing)
 
+        self._Log(f"STL sampling complete: actual={len(points):,}, target={target_count:,} points")
         normals = np.asarray(mesh.face_normals[face_idx], dtype=np.float32)
         return np.asarray(points, dtype=np.float32), self._NormalizeRows(normals)
 
@@ -327,12 +412,40 @@ class PointMap:
         min_bound = points.min(axis=0)
         voxel_idx = np.floor((points - min_bound[None, :]) / spacing).astype(np.int64)
         picked = {}
-        for i, key_arr in enumerate(voxel_idx):
-            key = tuple(int(v) for v in key_arr)
-            if key not in picked:
-                picked[key] = i
+        with self._Progress("STL: deduplicate samples", len(points), iterable=enumerate(voxel_idx)) as progress:
+            for i, key_arr in progress:
+                key = tuple(int(v) for v in key_arr)
+                if key not in picked:
+                    picked[key] = i
         idx = np.fromiter(picked.values(), dtype=np.int64)
         return points[idx], face_idx[idx]
+
+    def _PrepareMeshQuery(self, mesh):
+        """CUDA 显式预检；缓存读取和 CPU 构建不导入 Warp。"""
+        if self.mesh_query_device == "cpu":
+            return None
+        if self._mesh_query_backend is not None and self._mesh_query_mesh is mesh:
+            return self._mesh_query_backend
+        try:
+            from .mesh_query_warp import WarpMeshQuery
+        except ImportError as exc:
+            raise RuntimeError(
+                "CUDA mesh queries require warp-lang==0.10.1 in this Python environment. "
+                "Install the optional cuda dependency or select mesh_query_device: cpu."
+            ) from exc
+        with self._Stage(f"STL: initialize Warp mesh queries on {self.mesh_query_device}"):
+            backend = WarpMeshQuery(mesh, device=self.mesh_query_device)
+        self._mesh_query_backend, self._mesh_query_mesh = backend, mesh
+        self.mesh_query_stats = {
+            "backend": "warp", "device": str(backend.device), "device_name": backend.device_name,
+            "initialization_seconds": backend.initialization_seconds,
+            "bvh_seconds": backend.bvh_seconds, "warmup_seconds": backend.warmup_seconds,
+        }
+        self._Log(
+            f"STL mesh queries: Warp on {backend.device} ({backend.device_name}), "
+            f"BVH={backend.bvh_seconds:.3f}s, compile/preflight={backend.warmup_seconds:.3f}s"
+        )
+        return backend
 
     def _OrientMeshNormalsOutward(
         self,
@@ -347,22 +460,72 @@ class PointMap:
             eps = self.surface_sample_spacing * 0.05
         eps = max(float(eps), 1e-4)
         self.mesh_normal_check_offset = eps
+        # Keep explicit CUDA failures outside the legacy CPU fallback handler.
+        backend = self._PrepareMeshQuery(mesh)
+        if backend is not None:
+            return self._OrientMeshNormalsWarp(mesh, points, normals, eps, backend)
         try:
-            plus_inside = mesh.contains(points + normals * eps)
-            minus_inside = mesh.contains(points - normals * eps)
-            flip = plus_inside & (~minus_inside)
-            ambiguous = plus_inside == minus_inside
-            if np.any(ambiguous):
+            out = normals.copy()
+            ambiguous_count = 0
+            with self._Progress("STL: orient surface normals", len(points)) as progress:
+                for start in range(0, len(points), self.mesh_query_batch_size):
+                    end = min(start + self.mesh_query_batch_size, len(points))
+                    batch_points, batch_normals = points[start:end], normals[start:end]
+                    plus_inside = mesh.contains(batch_points + batch_normals * eps)
+                    minus_inside = mesh.contains(batch_points - batch_normals * eps)
+                    flip = plus_inside & (~minus_inside)
+                    ambiguous_count += int(np.count_nonzero(plus_inside == minus_inside))
+                    out[start:end][flip] *= -1.0
+                    progress.update(end - start)
+            if ambiguous_count:
                 warnings.warn(
-                    f"{int(np.count_nonzero(ambiguous))} STL sample normals have ambiguous inside/outside check; "
+                    f"{ambiguous_count} STL sample normals have ambiguous inside/outside check; "
                     "keep their STL face normal direction."
                 )
-            out = normals.copy()
-            out[flip] *= -1.0
             return out
         except Exception as exc:
             warnings.warn(f"failed to validate mesh normal orientation; use STL face normals: {exc}")
             return normals
+
+    def _OrientMeshNormalsWarp(self, mesh, points, normals, eps, backend):
+        out = normals.copy()
+        ambiguous_count = 0
+        rechecked_count = 0
+        started = time.perf_counter()
+        description = f"STL: orient surface normals (Warp {backend.device})"
+        with self._Progress(description, len(points)) as progress:
+            for start in range(0, len(points), self.mesh_query_batch_size):
+                end = min(start + self.mesh_query_batch_size, len(points))
+                batch_points, batch_normals = points[start:end], normals[start:end]
+                plus, minus, valid = backend.query_sides(batch_points, batch_normals, eps)
+                recheck = np.flatnonzero((~valid) | (plus == minus))
+                if recheck.size:
+                    # Reference queries stay bounded even for many ambiguous GPU results.
+                    self._Log(f"STL: CPU recheck {len(recheck):,} uncertain/failed point pairs")
+                    for offset in range(0, len(recheck), self._MESH_QUERY_BATCH_SIZE):
+                        rows = recheck[offset:offset + self._MESH_QUERY_BATCH_SIZE]
+                        plus[rows] = mesh.contains(batch_points[rows] + batch_normals[rows] * eps)
+                        minus[rows] = mesh.contains(batch_points[rows] - batch_normals[rows] * eps)
+                    rechecked_count += len(recheck)
+                ambiguous_count += int(np.count_nonzero(plus == minus))
+                out[start:end][plus & (~minus)] *= -1.0
+                progress.set_postfix(rechecked=rechecked_count, refresh=False)
+                progress.update(end - start)
+        elapsed = time.perf_counter() - started
+        self.mesh_query_stats.update(
+            point_count=len(points), query_seconds=elapsed,
+            rechecked_count=rechecked_count, ambiguous_count=ambiguous_count,
+        )
+        self._Log(
+            f"STL Warp normal checks complete: {len(points):,} points, "
+            f"CPU rechecked={rechecked_count:,}, ambiguous={ambiguous_count:,}, elapsed={elapsed:.3f}s"
+        )
+        if ambiguous_count:
+            warnings.warn(
+                f"{ambiguous_count} STL sample normals have ambiguous inside/outside check; "
+                "keep their STL face normal direction."
+            )
+        return out
 
     def _ComputeMeshMinThickness(self, mesh) -> float:
         if not bool(mesh.is_watertight):
@@ -372,23 +535,27 @@ class PointMap:
             return float("nan")
         try:
             import trimesh
-            points, face_idx = trimesh.sample.sample_surface(mesh, count=sample_count)
+            with self._Stage(f"STL: sample thickness rays ({sample_count:,} rays)"):
+                points, face_idx = trimesh.sample.sample_surface(mesh, count=sample_count)
             normals = np.asarray(mesh.face_normals[face_idx], dtype=np.float64)
             eps = max(float(np.max(np.ptp(np.asarray(mesh.vertices), axis=0))) * 1e-6, 1e-6)
-            origins = points - normals * eps
-            directions = -normals
-            locations, ray_index, _ = mesh.ray.intersects_location(
-                ray_origins=origins,
-                ray_directions=directions,
-                multiple_hits=True,
-            )
-            if len(ray_index) == 0:
-                return float("nan")
-            dist = np.linalg.norm(locations - origins[ray_index], axis=1)
-            valid = dist > eps * 10.0
-            if not np.any(valid):
-                return float("nan")
-            return float(np.min(dist[valid]))
+            minimum = np.inf
+            with self._Progress("STL: detect minimum thickness", sample_count, unit="ray") as progress:
+                for start in range(0, sample_count, self._MESH_QUERY_BATCH_SIZE):
+                    end = min(start + self._MESH_QUERY_BATCH_SIZE, sample_count)
+                    origins = points[start:end] - normals[start:end] * eps
+                    locations, ray_index, _ = mesh.ray.intersects_location(
+                        ray_origins=origins,
+                        ray_directions=-normals[start:end],
+                        multiple_hits=True,
+                    )
+                    if len(ray_index):
+                        dist = np.linalg.norm(locations - origins[ray_index], axis=1)
+                        valid = dist > eps * 10.0
+                        if np.any(valid):
+                            minimum = min(minimum, float(np.min(dist[valid])))
+                    progress.update(end - start)
+            return float(minimum) if np.isfinite(minimum) else float("nan")
         except Exception as exc:
             warnings.warn(f"failed to compute mesh minimum thickness: {exc}")
             return float("nan")
@@ -398,17 +565,9 @@ class PointMap:
         if self._raw_points is None or self._raw_tree is None:
             raise RuntimeError("raw source has not been loaded; use _BuildFromRawFile first")
         if self._raw_normals is None or self._raw_plane_error is None:
-            if self.verbose:
-                print("cal norm and plane error")
             self.NormCal()
-        if self.verbose:
-            print("detect edge")
         self.DetectRawBlockedArea()
-        if self.verbose:
-            print("filter")
         self.FilterLandingCandidates()
-        if self.verbose:
-            print("down sample")
         self.DownSample()
 
     def _WriteSavedFile(self, saved_file: Optional[str] = None):
@@ -422,68 +581,69 @@ class PointMap:
             self.FilterLandingCandidates()
         if self._tree is None or self.points.shape[0] == 0:
             self.DownSample()
-        np.savez_compressed(
-            saved_file,
-            map_version=np.array([3], dtype=np.int32),
-            # file_type=np.array([self.file_type]),
-            original_file=np.array(["" if self.original_file is None else self.original_file]),
-            source_scale=np.array([np.nan if self.source_scale is None else float(self.source_scale)], dtype=np.float32),
-            # surface_sample_spacing=np.array([self.surface_sample_spacing], dtype=np.float32),
-            # mesh_is_watertight=np.array([False if self.mesh_is_watertight is None else bool(self.mesh_is_watertight)], dtype=np.bool_),
-            # mesh_min_thickness=np.array([np.nan if self.mesh_min_thickness is None else float(self.mesh_min_thickness)], dtype=np.float32),
-            # mesh_normal_check_offset=np.array([np.nan if self.mesh_normal_check_offset is None else float(self.mesh_normal_check_offset)], dtype=np.float32),
-            # mesh_area=np.array([np.nan if self.mesh_area is None else float(self.mesh_area)], dtype=np.float32),
-            bounds=self._bounds,
-            raw_points=self._raw_points,
-            # voxel_size=np.array([self.voxel_size], dtype=np.float32),
-            # suction_radius=np.array([self.suction_radius], dtype=np.float32),
-            # normal_radius=np.array([self.normal_radius], dtype=np.float32),
-            points=self.points,
-            normals=self.normals,
-            landing_count=np.array([self.landing_count], dtype=np.int64),
-            edge_points = self.edge_points
-        )
+        with self._Stage(f"Save point map ({len(self.points):,} points)"):
+            np.savez_compressed(
+                saved_file,
+                map_version=np.array([3], dtype=np.int32),
+                # file_type=np.array([self.file_type]),
+                original_file=np.array(["" if self.original_file is None else self.original_file]),
+                source_scale=np.array([np.nan if self.source_scale is None else float(self.source_scale)], dtype=np.float32),
+                # surface_sample_spacing=np.array([self.surface_sample_spacing], dtype=np.float32),
+                # mesh_is_watertight=np.array([False if self.mesh_is_watertight is None else bool(self.mesh_is_watertight)], dtype=np.bool_),
+                # mesh_min_thickness=np.array([np.nan if self.mesh_min_thickness is None else float(self.mesh_min_thickness)], dtype=np.float32),
+                # mesh_normal_check_offset=np.array([np.nan if self.mesh_normal_check_offset is None else float(self.mesh_normal_check_offset)], dtype=np.float32),
+                # mesh_area=np.array([np.nan if self.mesh_area is None else float(self.mesh_area)], dtype=np.float32),
+                bounds=self._bounds,
+                raw_points=self._raw_points,
+                # voxel_size=np.array([self.voxel_size], dtype=np.float32),
+                # suction_radius=np.array([self.suction_radius], dtype=np.float32),
+                # normal_radius=np.array([self.normal_radius], dtype=np.float32),
+                points=self.points,
+                normals=self.normals,
+                landing_count=np.array([self.landing_count], dtype=np.int64),
+                edge_points = self.edge_points
+            )
         self.saved_file = saved_file
-        if self.verbose:
-            print(f"save point map to {saved_file}")
+        self._Log(f"Saved point map to {saved_file}")
 
     def _BuildFromSavedFile(self, saved_file: str):
         """从 npz 保存文件读取处理结果。"""
         if not os.path.exists(saved_file):
             raise FileNotFoundError(saved_file)
         has_bounds = False
-        with np.load(saved_file) as data:
-            version = int(data["map_version"][0]) if "map_version" in data else 0
-            if version < 2:
-                warnings.warn("point map uses the old filtering rules; rebuild it from the raw source")
-            if "raw_points" in data:
-                self._raw_points = data["raw_points"].astype(np.float32)
-            else:
-                warnings.warn("point map has no raw_points; rebuild it from the raw source to display original samples")
-            # if "file_type" in data:
-            #     self.file_type = str(data["file_type"][0])
-            if "original_file" in data:
-                original_file = str(data["original_file"][0])
-                self.original_file = None if original_file == "" else original_file
-            if "source_scale" in data and np.isfinite(data["source_scale"][0]):
-                self.source_scale = float(data["source_scale"][0])
-            # if "surface_sample_spacing" in data:
-            #     self.surface_sample_spacing = float(data["surface_sample_spacing"][0])
-            # if "mesh_is_watertight" in data:
-            #     self.mesh_is_watertight = bool(data["mesh_is_watertight"][0])
-            # if "mesh_min_thickness" in data:
-            #     self.mesh_min_thickness = float(data["mesh_min_thickness"][0])
-            # if "mesh_normal_check_offset" in data:
-            #     self.mesh_normal_check_offset = float(data["mesh_normal_check_offset"][0])
-            # if "mesh_area" in data:
-            #     self.mesh_area = float(data["mesh_area"][0])
-            if "bounds" in data:
-                self._bounds = data["bounds"].astype(np.float32)
-                has_bounds = True
-            self.points = data["points"].astype(np.float32)
-            self.normals = data["normals"].astype(np.float32)
-            self.landing_count = int(data["landing_count"][0])
-            self.edge_points = data["edge_points"].astype(np.float32)
+        with self._Stage("Load saved point map"):
+            with np.load(saved_file) as data:
+                version = int(data["map_version"][0]) if "map_version" in data else 0
+                if version < 2:
+                    warnings.warn("point map uses the old filtering rules; rebuild it from the raw source")
+                if "raw_points" in data:
+                    self._raw_points = data["raw_points"].astype(np.float32)
+                else:
+                    warnings.warn("point map has no raw_points; rebuild it from the raw source to display original samples")
+                # if "file_type" in data:
+                #     self.file_type = str(data["file_type"][0])
+                if "original_file" in data:
+                    original_file = str(data["original_file"][0])
+                    self.original_file = None if original_file == "" else original_file
+                if "source_scale" in data and np.isfinite(data["source_scale"][0]):
+                    self.source_scale = float(data["source_scale"][0])
+                # if "surface_sample_spacing" in data:
+                #     self.surface_sample_spacing = float(data["surface_sample_spacing"][0])
+                # if "mesh_is_watertight" in data:
+                #     self.mesh_is_watertight = bool(data["mesh_is_watertight"][0])
+                # if "mesh_min_thickness" in data:
+                #     self.mesh_min_thickness = float(data["mesh_min_thickness"][0])
+                # if "mesh_normal_check_offset" in data:
+                #     self.mesh_normal_check_offset = float(data["mesh_normal_check_offset"][0])
+                # if "mesh_area" in data:
+                #     self.mesh_area = float(data["mesh_area"][0])
+                if "bounds" in data:
+                    self._bounds = data["bounds"].astype(np.float32)
+                    has_bounds = True
+                self.points = data["points"].astype(np.float32)
+                self.normals = data["normals"].astype(np.float32)
+                self.landing_count = int(data["landing_count"][0])
+                self.edge_points = data["edge_points"].astype(np.float32)
         self._raw_normals = None
         self._mesh_sample_normals = None
         self._raw_plane_error = None
@@ -495,24 +655,24 @@ class PointMap:
             self._bounds = np.column_stack([self.points.min(axis=0), self.points.max(axis=0)]).astype(np.float32)
         self.target_file = saved_file
         self.saved_file = saved_file
-        if self.verbose:
-            print(f"load point map from {saved_file}")
+        self._Log(f"Loaded point map from {saved_file}: {len(self.points):,} points")
 
     def _RebuildQueryTrees(self):
-        self._tree = cKDTree(self.points) if self.points.shape[0] > 0 else None
-        # 沿 normal 方向对 landing_points 延伸 suction2footend 距离，也就是从吸盘底部到 foot 关节位置。
-        self.landing_points = (
-            self.points[:self.landing_count]
-            + self.normals[:self.landing_count] * self.suction_to_foot_offset
-        )
-        self._landing_tree = (
-            cKDTree(self.landing_points)
-            if self.landing_points.shape[0] > 0 else None
-        )
-        self._edge_tree = (
-            cKDTree(self.edge_points)
-            if self.edge_points.shape[0]>0 else None
-        )
+        with self._Stage("Build online KDTrees"):
+            self._tree = cKDTree(self.points) if self.points.shape[0] > 0 else None
+            # 沿 normal 方向对 landing_points 延伸 suction2footend 距离，也就是从吸盘底部到 foot 关节位置。
+            self.landing_points = (
+                self.points[:self.landing_count]
+                + self.normals[:self.landing_count] * self.suction_to_foot_offset
+            )
+            self._landing_tree = (
+                cKDTree(self.landing_points)
+                if self.landing_points.shape[0] > 0 else None
+            )
+            self._edge_tree = (
+                cKDTree(self.edge_points)
+                if self.edge_points.shape[0]>0 else None
+            )
 
     def _ReadCloud(self, cloud_file: str) -> np.ndarray:
         """读取 PLY 点云。忽略文件自带法向，只使用点重新计算 PCA 法向。"""
@@ -566,9 +726,11 @@ class PointMap:
         normals = np.zeros_like(points)
         plane_error = np.full(points.shape[0], np.inf, dtype=np.float32)
 
-        for start in range(0, len(points), 2048):
-            neighborhoods = self._raw_tree.query_ball_point(points[start:start + 2048], r=radius)
-            for i, idx in enumerate(neighborhoods, start):
+        with self._Progress(
+            "PCA normals / plane error", len(points),
+            iterable=self._PointNeighborhoods(points, radius),
+        ) as progress:
+            for i, idx in progress:
                 if len(idx) < max(3, int(min_neighbors)):
                     continue
                 neigh = points[idx].astype(np.float64)
@@ -578,22 +740,23 @@ class PointMap:
                 normals[i] = eigenvectors[:, 0]
                 plane_error[i] = np.sqrt(max(float(eigenvalues[0]), 0.0))
 
-        invalid = ~np.isfinite(plane_error)
-        if np.any(invalid):
-            if self._mesh_sample_normals is not None:
-                normals[invalid] = self._mesh_sample_normals[invalid]
-            elif np.any(~invalid):
-                valid_tree = cKDTree(points[~invalid])
-                _, nearest = valid_tree.query(points[invalid])
-                normals[invalid] = normals[~invalid][nearest]
-            else:
-                normals[invalid, 2] = 1.0
+        with self._Stage("Orient PCA normals"):
+            invalid = ~np.isfinite(plane_error)
+            if np.any(invalid):
+                if self._mesh_sample_normals is not None:
+                    normals[invalid] = self._mesh_sample_normals[invalid]
+                elif np.any(~invalid):
+                    valid_tree = cKDTree(points[~invalid])
+                    _, nearest = valid_tree.query(points[invalid])
+                    normals[invalid] = normals[~invalid][nearest]
+                else:
+                    normals[invalid, 2] = 1.0
 
-        if self._mesh_sample_normals is not None:
-            flip = np.einsum("ij,ij->i", normals, self._mesh_sample_normals) < 0.0
-            normals[flip] *= -1.0
-        else:
-            normals = self._OrientRawCloudNormals(points, normals)
+            if self._mesh_sample_normals is not None:
+                flip = np.einsum("ij,ij->i", normals, self._mesh_sample_normals) < 0.0
+                normals[flip] *= -1.0
+            else:
+                normals = self._OrientRawCloudNormals(points, normals)
         self._raw_normals = normals
         self._raw_plane_error = plane_error
 
@@ -667,11 +830,11 @@ class PointMap:
         boundary_gap = np.zeros(points.shape[0], dtype=np.bool_)
         valid_normal = np.isfinite(self._raw_plane_error)
         angle_limit = np.cos(self.edge_normal_angle_threshold)
-        for start in range(0, len(points), 2048):
-            neighborhoods = self._raw_tree.query_ball_point(
-                points[start:start + 2048], r=self.normal_radius
-            )
-            for i, neighbors in enumerate(neighborhoods, start):
+        with self._Progress(
+            "Detect edges / boundaries", len(points),
+            iterable=self._PointNeighborhoods(points, self.normal_radius),
+        ) as progress:
+            for i, neighbors in progress:
                 if not valid_normal[i]:
                     boundary_gap[i] = True
                     continue
@@ -695,14 +858,15 @@ class PointMap:
                 gaps = np.diff(np.r_[angle, angle[0] + 2.0 * np.pi])
                 boundary_gap[i] = np.max(gaps) > self.boundary_angle_gap_threshold
 
-        feature_mask = boundary_gap | normal_edge
-        self._raw_edge_index = np.flatnonzero(feature_mask)
-        self.edge_points = points[self._raw_edge_index]
-        self._edge_tree = cKDTree(self.edge_points) if self.edge_points.size else None
-        blocked_mask = feature_mask.copy()
-        if self._edge_tree is not None and self.edge_buffer_distance > 0.0:
-            distance, _ = self._edge_tree.query(points)
-            blocked_mask |= distance < self.edge_buffer_distance
+        with self._Stage("Expand blocked edges"):
+            feature_mask = boundary_gap | normal_edge
+            self._raw_edge_index = np.flatnonzero(feature_mask)
+            self.edge_points = points[self._raw_edge_index]
+            self._edge_tree = cKDTree(self.edge_points) if self.edge_points.size else None
+            blocked_mask = feature_mask.copy()
+            if self._edge_tree is not None and self.edge_buffer_distance > 0.0:
+                distance, _ = self._edge_tree.query(points)
+                blocked_mask |= distance < self.edge_buffer_distance
 
         self._raw_blocked_mask = blocked_mask
         return blocked_mask
@@ -714,15 +878,16 @@ class PointMap:
         if self._raw_blocked_mask is None:
             self.DetectRawBlockedArea()
 
-        plane_error = self._raw_plane_error
-        blocked_mask = self._raw_blocked_mask
-        valid_mask = (~blocked_mask) & (plane_error <= self.plane_error_threshold)
+        with self._Stage("Filter landing candidates"):
+            plane_error = self._raw_plane_error
+            blocked_mask = self._raw_blocked_mask
+            valid_mask = (~blocked_mask) & (plane_error <= self.plane_error_threshold)
 
-        self._quality = LandingQuality(
-            plane_error=plane_error,
-            blocked_mask=blocked_mask,
-            valid_mask=valid_mask,
-        )
+            self._quality = LandingQuality(
+                plane_error=plane_error,
+                blocked_mask=blocked_mask,
+                valid_mask=valid_mask,
+            )
         return self._quality
 
     def _AnyTangent(self, normal: np.ndarray) -> np.ndarray:
@@ -742,14 +907,17 @@ class PointMap:
         if valid_idx.size == 0:
             warnings.warn("no valid landing point after filtering; all surface points remain in the collision map")
 
-        picked_idx = self._VoxelPickRawIndices(valid_idx)
+        with self._Stage(f"Downsample landing points ({len(valid_idx):,} inputs)"):
+            picked_idx = self._VoxelPickRawIndices(valid_idx)
         nonlanding_idx = np.where(~self._quality.valid_mask)[0]
-        picked_nonlanding_idx = self._VoxelPickRawIndices(nonlanding_idx)
+        with self._Stage(f"Downsample nonlanding points ({len(nonlanding_idx):,} inputs)"):
+            picked_nonlanding_idx = self._VoxelPickRawIndices(nonlanding_idx)
 
         combined_idx = np.concatenate([picked_idx, picked_nonlanding_idx]).astype(np.int64)
         self.points = self._raw_points[combined_idx]
         self.normals = self._raw_normals[combined_idx]
         self.landing_count = picked_idx.shape[0]
+        self._Log(f"Downsampled map: {len(self.points):,} points, landing={self.landing_count:,}, nonlanding={len(picked_nonlanding_idx):,}")
         self._RebuildQueryTrees()
 
     def _VoxelPickRawIndices(self, raw_idx: np.ndarray) -> np.ndarray:

@@ -82,11 +82,28 @@ Flags ExpertClimb::ContactDetection(const JointMatrix& q,const JointMatrix& torq
   return detected;
 }
 void ExpertClimb::PlanGait(const Vec3& command,const JointMatrix& q,const JointMatrix& torque,const Ratios& attached) {
-  const auto landed=ContactDetection(q,torque);
+  Flags confirmed_attached{},confirmed_released{};
+  // 磁吸消息为 float32，落地和换组均与 Python 使用相同精度比较。
   for (int i=0;i<6;++i) {
-    if (landed[i]) { state.targets.row(i)=state.feet.row(i); state.gaits[i]=true; }
+    const float ratio=static_cast<float>(attached[i]);
+    confirmed_attached[i]=ratio>static_cast<float>(config.magnetic_attach_above);
+    confirmed_released[i]=ratio<static_cast<float>(config.magnetic_release_below);
+  }
+  auto landed=ContactDetection(q,torque);
+  if (config.operating_mode==OperatingMode::Ground){
+    for (int i=0;i<6;i++){
+      landed[i]=landed[i] || (confirmed_attached[i] && !state.gaits[i]);
+    }
+  }
+  for (int i=0;i<6;i++){
+    if (landed[i]){
+      state.targets.row(i) = state.feet.row(i);
+      state.gaits[i]=true;
+    }
     state.adhesions[i]=state.gaits[i];
   }
+
+
   const auto next=ComputeFootTargets(command);
   const auto workspace=CheckWorkspace(next),clearance=CheckLegClearance(next);
   bool move_body=true;
@@ -98,15 +115,20 @@ void ExpertClimb::PlanGait(const Vec3& command,const JointMatrix& q,const JointM
     move_body &= swing || (workspace[i] && clearance[i]);
   }
   if (move_body) for (int i=0;i<6;++i) if (state.gaits[i]) state.targets.row(i).head<2>()=next.row(i).head<2>();
+  // 与 Python 的悬空调试模式一致：六腿落地后无需电磁铁反馈即可换组。
+  if (config.operating_mode==OperatingMode::Suspended &&
+      std::all_of(state.gaits.begin(),state.gaits.end(),[](bool stance) { return stance; })) {
+    confirmed_attached.fill(true);
+    confirmed_released.fill(true);
+  }
   const auto& next_group=config.groups[1-state.stance_group];
   const auto& old_group=config.groups[state.stance_group];
   bool attached_ok=true,released_ok=true;
-  // 磁吸消息为 float32，阈值比较与 Python 的同精度行为一致。
-  for (int i:next_group) attached_ok &= static_cast<float>(attached[i])>static_cast<float>(config.magnetic_attach_above) && state.gaits[i];
+  for (int i:next_group) attached_ok &= confirmed_attached[i] && state.gaits[i];
   if (attached_ok) {
     for (int i:old_group) {
       state.adhesions[i]=false;
-      released_ok &= static_cast<float>(attached[i])<static_cast<float>(config.magnetic_release_below);
+      released_ok &= confirmed_released[i];
     }
     if (released_ok) {
       state.stance_group=1-state.stance_group; state.swing_reached.fill(false); state.contact_count.fill(0); state.gaits.fill(false);
@@ -125,7 +147,8 @@ JointMatrix ExpertClimb::ComputeFootTargets(const Vec3& command) {
     Mat3 rotation; rotation << c,s,0, -s,c,0, 0,0,1;
     const Vec3 translation(delta.x(),delta.y(),0);
     Vec3 target=kin.R2B(rotation*(body-translation),i);
-    state.swing_reached[i]=state.swing_reached[i] || foot.z()>=start(i,2)-.005;
+    // 目标到达抬腿高度并不代表实际脚已经抬起。
+    state.swing_reached[i]=state.swing_reached[i] || state.feet(i,2)>=start(i,2)-.005;
     const double speed=nominal*std::clamp((body.z()+.16)/.12,.1,1.);
     if (state.gaits[i]) {
       const double error=foot.z()+config.stance_height,increment=config.control_dt*speed*.2;

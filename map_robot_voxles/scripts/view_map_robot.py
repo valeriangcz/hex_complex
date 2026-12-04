@@ -23,6 +23,7 @@ def make_state(map_config_file, robot_config_file):
     robot = load_robot(robot_config_file)
     return HexState(robot.kin, robot_voxels=robot,
                     point_map_file=resolve_path(config, config['point_map_file']),
+                    env_voxel_scale=float(config.get('env_voxel_scale', 0.01)),
                     env_cache_file=resolve_path(config, config['env_cache_file']))
 
 

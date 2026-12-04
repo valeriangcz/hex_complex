@@ -36,6 +36,8 @@ class ExpertAdapter:
                 common['operating_mode'] = config.operating_mode
             self.expert = controller(motor_positions=initial.motor_positions,
                                      foot_positions=initial.foot_positions,**common)
+        if config.expert_type == "complex":
+            self.expert.record_planning = config.recording_enabled
         self.switch_count = 0
         self.export_sim_info()
 
@@ -72,7 +74,7 @@ class ExpertAdapter:
         self.export_sim_info()
         # Only small control-state fields are copied; models, caches and paths stay shared.
         fields = (
-            'q_des','B_e_cur','B_landing_n','B_support_n','landing_point','W_landing_points',
+            'q_des','B_e_cur','B_landing_n','B_support_n','W_landing_n','W_support_n','landing_point','W_landing_points',
             'q3_branches','gaits','last_gaits','adhesions','initial_pose',
             '_foot_target_leg','_previous_contact_feet','static_contact_forces_R',
             '_tau_ff_support_mask','_tau_ff_transition_start','_tau_ff_transition_remaining',
@@ -173,7 +175,13 @@ class ExpertAdapter:
     def planning_snapshot(self):
         """Read-only native complex planning state; recorder owns copied snapshots."""
         e = self.expert
-        return dict(landing_leg=e.landing_point.T, landing_world=e.W_landing_points.T,
+        index = int(e.follow_path_index)
+        target_valid = 0 <= index < len(e.interp_path_T)
+        events, e.planning_events = e.planning_events, []
+        return dict(target_pose=e.interp_path_T[index] if target_valid else np.full((4,4),np.nan),
+                    target_valid=target_valid, body_plan_id=e.body_plan_id,
+                    landing_normal_world=e.W_landing_n.T, support_normal_world=e.W_support_n.T,
+                    events=events, landing_leg=e.landing_point.T, landing_world=e.W_landing_points.T,
                     stance=e.gaits, trajectory_index=e.q_traj_index,
                     feet=e.B_e_traj, body=e.interp_path_T,
                     follow_path_index=e.follow_path_index,

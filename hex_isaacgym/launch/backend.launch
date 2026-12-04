@@ -3,8 +3,13 @@
   <arg name="config" default="$(find hex_isaacgym)/config/plane.yaml"/>
   <arg name="device" default=""/>
   <arg name="headless" default="false"/>
+  <arg name="show_camera" default="false"/>
   <arg name="publish_clock" default="false"/>
   <param if="$(arg publish_clock)" name="/use_sim_time" value="true"/>
   <node pkg="hex_isaacgym" type="sim_node.py" name="hex_sim" output="screen" required="true"
         args="--config '$(arg config)' --to-sim-info '$(arg to_sim_info)' --device '$(arg device)' --headless $(arg headless) --publish-clock $(arg publish_clock)"/>
+  <group unless="$(arg headless)">
+    <node if="$(arg show_camera)" pkg="rqt_image_view" type="rqt_image_view" name="hex_follow_camera_view"
+          args="/hex/sim/follow_camera/image_raw" output="screen" required="false"/>
+  </group>
 </launch>

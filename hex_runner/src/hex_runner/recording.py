@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import datetime
 import json
+import hashlib
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Lock, Thread
@@ -21,6 +22,16 @@ def json_text(value):
 
 # (dtype, shape per record). Every dataset has an unlimited first dimension.
 SCHEMAS = {
+    'simulation': dict(stamp_ns=('i8', ()), received_ns=('i8', ()),
+        sim_time=('f8', ()), reset_count=('i8', ()),
+        contact_force_world=('f8', (6, 3)), adhesion_force_world=('f8', (6, 3)),
+        adhesion_force=('f8', (6,)), suction_force_max=('f8', ()),
+        static_friction=('f8', ()), dynamic_friction=('f8', ()), robot_friction=('f8', ())),
+    'planning_events': dict(id=('i8', ()), kind=('str', ()), body_plan_id=('i8', ()),
+        legs=('?', (6,)), started_ns=('i8', ()), finished_ns=('i8', ()),
+        duration_s=('f8', ()), success=('?', ()), error=('str', ()),
+        reset_count=('i8', ()), body_trajectory_id=('i8', ()),
+        trajectory_id=('i8', (6,))),
     'feedback/pose': dict(stamp_ns=('i8', ()), received_ns=('i8', ()),
                           position=('f8', (3,)), quaternion_xyzw=('f8', (4,)),
                           valid=('?', ()), frame_id=('str', ())),
@@ -36,6 +47,8 @@ SCHEMAS = {
                    compute_count=('i8', ()), failure_reason=('str', ()),
                    motor_servo_disabled=('?', ()), magnetic_forced_off=('?', ())),
     'planning': dict(received_ns=('i8', ()), landing_leg=('f8', (6, 3)),
+                     target_pose=('f8', (4, 4)), target_valid=('?', ()), body_plan_id=('i8', ()),
+                     landing_normal_world=('f8', (6, 3)), support_normal_world=('f8', (6, 3)),
                      landing_world=('f8', (6, 3)), stance=('?', (6,)),
                      trajectory_index=('i8', (6,)), trajectory_id=('i8', (6,)),
                      body_trajectory_id=('i8', ()), follow_path_index=('i8', ()),
@@ -126,11 +139,18 @@ class H5Recorder:
                                                        points=points, received_ns=now)))
                 ids.append(self.trajectory_ids[key])
             records.append(('planning', dict(received_ns=now,
+                target_pose=snapshot['target_pose'], target_valid=snapshot['target_valid'],
+                body_plan_id=snapshot['body_plan_id'],
+                landing_normal_world=snapshot['landing_normal_world'],
+                support_normal_world=snapshot['support_normal_world'],
                 landing_leg=snapshot['landing_leg'], landing_world=snapshot['landing_world'],
                 stance=snapshot['stance'], trajectory_index=snapshot['trajectory_index'],
                 trajectory_id=ids[:6], body_trajectory_id=ids[6],
                 follow_path_index=snapshot['follow_path_index'],
                 swing_failures=json_text(snapshot['swing_failures']))))
+            for event in snapshot['events']:
+                records.append(('planning_events', dict(event, reset_count=runner.reset_count,
+                    body_trajectory_id=ids[6], trajectory_id=ids[:6])))
             self.submit(records)
         except Exception as exc:
             self.fail('planning capture: ' + str(exc))
@@ -150,14 +170,20 @@ class H5Recorder:
             import h5py  # Optional for other experts and when recording is disabled.
             self.path.parent.mkdir(parents=True, exist_ok=True)
             handle = h5py.File(str(self.path), 'x')
-            handle.attrs.update(schema_version=1, normal_close=False, incomplete=True,
+            reference_path = self.config.resources.get('se3_path', '')
+            reference_hash = (hashlib.sha256(Path(reference_path).read_bytes()).hexdigest()
+                              if reference_path and Path(reference_path).is_file() else '')
+            handle.attrs.update(schema_version=2, normal_close=False, incomplete=True,
                 error='', config_json=json_text(asdict(self.config)),
                 leg_names=json_text(list(self.config.leg_names)),
-                units='position=m; joint angles=rad; motor velocity=rad/s; torque=N*m; timestamps=ns',
+                units='position=m; joint angles=rad; motor velocity=rad/s; torque=N*m; force=N; timestamps=ns; duration=s',
                 time_basis='stamp_ns=source ROS clock; received_ns=host monotonic clock',
-                coordinate_frames='pose,landing_world,body=world; landing_leg,feet=per-leg B frame',
+                coordinate_frames='pose,landing_world,body,normals,simulation forces=world; landing_leg,feet=per-leg B frame',
                 trajectory_dt=self.config.control_dt,
-                measurements='feedback only; no differentiated body velocity; planning is not measurement')
+                measurements='feedback is measurement; planning is target; simulation is physics diagnostic',
+                force_convention='simulation forces act ON robot in world axes; robot ON environment is -(contact+adhesion)',
+                planning_duration='wall time per actual batch call, includes failed attempts; seconds',
+                reference_path=str(reference_path), reference_path_sha256=reference_hash)
             for path, fields in SCHEMAS.items():
                 group = handle.require_group(path)
                 for name, (dtype, shape) in fields.items():

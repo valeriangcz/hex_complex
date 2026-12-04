@@ -12,6 +12,13 @@ roslaunch hex_runner runner.launch mode:=climb
 roslaunch hex_runner runner.launch mode:=climb implementation:=python
 ```
 
+仿真相机窗口使用 Qt 版 `rqt_image_view`，由 `sim.launch` 的 `show_camera` 参数控制：complex 默认打开，其他模式默认关闭。
+机器人模型统一由 `config/<模式>.yaml` 中的 `robot_urdf` 选择。runner 将路径写入自动生成的
+`to_sim_info.yaml`，Isaac Gym 从该文件读取同一模型；后端 YAML 不再重复配置 `asset.robot_urdf`。
+切换普通版、彩色版或四足模型后，重新启动 runner/仿真；不要手改 `to_sim_info.yaml`。
+例如 `roslaunch hex_runner sim.launch mode:=complex show_camera:=false` 关闭相机窗口。
+`headless:=true` 始终不打开窗口；相机本身是否渲染和发布由后端 YAML 的 `follow_camera.enabled` 控制。
+
 在 `config/climb.yaml` 中选择工况，修改后重启 runner：
 
 ```yaml
@@ -51,6 +58,122 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python3 src/hex_runner/scripts/benchmar
 磁吸接口：`attached_*` 为归一化浮点读数，`enabled_*` 为实际通电状态。runner 原样传递读数，
 两个 expert 使用本模式 YAML 的 `expert_parameters.magnetic_attach_above`（默认 0.85）和
 `magnetic_release_below`（默认 0.05）作六腿统一判断；中间区不确认吸附或释放，不影响 valid。
+
+## 仿真双窗口录像
+
+`sim.launch` 在非 headless 且打开相机窗口时，默认启动 `hex_window_recorder` 待命，
+不会自动录像。先调整 Isaac Gym viewer 的视角以及两个窗口的大小、位置，再调用服务：
+
+```bash
+roslaunch hex_runner sim.launch mode:=complex
+# 在另一个已 source 工作区的终端中操作：
+rosservice call /hex/video_recording/set "data: true"
+rosservice call /hex/video_recording/set "data: false"
+```
+
+服务类型是 `std_srvs/SetBool`：true 同时开始两路，false 停止并等待 MP4 保存完成。
+响应的 `success` 和 `message` 给出结果及文件路径；开始后重复 true 不会另开文件，
+停止后重复 false 会返回最近的保存路径。每次重新开始会创建新目录：
+
+```text
+${data_root}/videos/日期时间_唯一标识/
+  viewer.mp4
+  follow_camera.mp4
+  viewer.ffmpeg.log
+  follow_camera.ffmpeg.log
+```
+
+`data_root` 沿用现有参数，默认是工作区的 `data`。可以用
+`recording_dir:=/绝对路径` 覆盖整个录像根目录，或用 `recording_fps:=30` 调整目标采集帧率
+（当前 `sim.launch` 默认 50，单独 rosrun 默认 25）。编码线程默认自动选择，
+可用 `recording_threads:=8` 指定每路编码线程数；单独 rosrun 使用 `_encoding_threads:=8`。
+`record_windows:=false` 关闭录像节点；`headless:=true` 不启动它。
+其他模式需先启用后端相机，再用 `show_camera:=true` 打开第二个窗口。
+
+两路视频可以独立设置输出分辨率，不必等于窗口或显示器分辨率：
+
+```bash
+roslaunch hex_runner sim.launch mode:=complex recording_fps:=30 \
+  viewer_video_size:=1920x1080 camera_video_size:=1280x960
+```
+
+也可直接修改 `sim.launch` 中这两个 arg 的默认值。默认留空，或设为 `source` 时保持
+窗口原始尺寸；显式尺寸需为正偶数的 `宽x高`。输出按比例缩放，居中补黑边，不裁掉画面。
+单独运行录像节点时使用 `_viewer_video_size:=1920x1080 _camera_video_size:=1280x960`。
+这些参数在录像节点启动时读取，修改后需重启录像节点。
+
+该设置只改变保存视频的尺寸，不移动或缩放实际窗口，也不改变仿真相机的分辨率。
+缩小输出可降低颜色转换与编码负载，但 X11 仍先采集整个窗口；若桌面采集本身较慢，
+还需手动缩小实际窗口，才能同时减少采集成本。
+
+录像需要 **X11 桌面、可用的 DISPLAY、x11-utils，以及支持 x11grab 和 libx264 的 FFmpeg**。
+兼容 Ubuntu 20.04 自带的 FFmpeg 4.2，无需为了 `window_id` 升级。
+支持 `window_id` 时直接采集窗口；不支持时自动按开始录制时两个窗口在桌面上的
+坐标和大小分别采集区域。服务开始响应和日志中会显示 `capture=window` 或 `capture=region`。
+可先检查能力：
+
+```bash
+sudo apt install ffmpeg x11-utils
+ffmpeg -hide_banner -h demuxer=x11grab  # 无 window_id 也可录制，自动使用固定区域
+ffmpeg -hide_banner -encoders          # 输出需包含 libx264
+xwininfo -root                        # 确认可访问当前桌面
+```
+
+录制的是两个窗口的内容区，包括 rqt 工具栏；不包含桌面窗口边框。使用 H.264 编码、
+无音频、隐藏鼠标；奇数尺寸仅补黑边到偶数像素。按现实时间录制，与 `/clock` 无关，
+两路共同开始/停止，但不保证逐帧同步。录制期间保持窗口可见、不被遮挡且位置、尺寸固定。
+固定区域方式不跟随窗口，也不检查窗口移动或缩放；区域内出现的其他窗口会被录进去。
+按窗口 ID 方式中，最小化、关闭或缩小窗口可能导致 FFmpeg 退出。
+
+目标 FPS 不保证实际采集速率。输出保留实际采集时间间隔，采用可变帧率，不靠重复帧补齐
+设定的 FPS。高分辨率双路录制需同时承担两路桌面采集、颜色转换和编码；例如
+4984×2826 与 2304×4022 的两个窗口，以 50 FPS 采集约需处理 11.7 亿像素/秒。
+若仍有卡顿，可先设 `recording_fps:=30`，或缩小窗口以减少采集像素数。
+每路日志会记录分辨率、目标 FPS、编码线程设置、实际编码器参数和最后的
+`last_progress`（frame/fps/speed/dup_frames/drop_frames），用于区分目标帧率与实际处理速度。
+
+录像节点独立运行，只按桌面窗口标题匹配 Isaac Gym viewer 和 rqt，不查询目标程序的
+ROS 节点或 PID。目标窗口可由其他程序独立启动，但必须先打开；录像节点本身不创建它们。
+匹配失败或有歧义时会拒绝开始。也可以用显式窗口 ID 录制任意两个窗口，与标题无关。
+先运行 `xwininfo` 并点击对应窗口，取得其 Window id，
+在开始录制前指定（十六进制 ID 应使用字符串）：
+
+```bash
+rosparam set /hex_window_recorder/viewer_window_id '"0x123456"'
+rosparam set /hex_window_recorder/camera_window_id '"0x234567"'
+```
+
+也可在启动时通过 launch 参数指定：
+
+```bash
+roslaunch hex_runner sim.launch mode:=complex \
+  viewer_window_id:=0x123456 camera_window_id:=0x234567
+```
+
+若想直接写在 `sim.launch` 中，可修改其中两个参数的默认值：
+
+```xml
+<arg name="viewer_window_id" default="0x123456"/>
+<arg name="camera_window_id" default="0x234567"/>
+```
+
+留空时自动按标题匹配。窗口关闭重建后 ID 可能改变，需重新获取；ID 适合指定已打开的窗口，
+不适合作为每次启动新窗口时的固定标识。已有录像节点运行时，也可继续用上面的 `rosparam set`
+在开始录制前更新 ID，无需重启节点。
+
+启动成功要求两路都已输出视频帧。任一路异常退出时会结束另一路，保留文件与日志并报错。
+停止时正常封装 MP4；超时会升级信号清理进程并返回失败，视频可能不完整。
+正常退出 roslaunch 也会尝试保存；SIGKILL、断电等强制中断不保证文件完整。
+录像错误不停止仿真或控制节点，现有 complex H5 记录独立运行。
+
+自动测试不需要桌面或 Isaac Gym：
+
+```bash
+python3 -m unittest discover -s src/hex_runner/tests -p test_window_recording.py -v
+```
+
+已安装 FFmpeg/ffprobe 时还会用生成的测试图像验证真实 MP4 编码、奇数尺寸补边和保存，
+否则跳过该项。实际窗口采集仍需在桌面中手动验收。
 
 ## complex H5 记录
 
@@ -201,6 +324,8 @@ ROS 电机模式 2 已删除；模式 0 为零力矩，模式 -1 为失能。
 runner 只解析 YAML 参数，直接创建 `ExpertComplex(...)` 或 `ExpertClimb(...)`。
 Expert 在创建时完成模型加载和初态计算；complex 还加载唯一一套 voxel 与参考路径。
 Adapter 不单独保存路径或环境，规划和完成判断使用 Expert 内部状态。
+complex 的 `expert_parameters.env_voxel_scale` 会传给 `HexState`，必须与环境缓存的构建分辨率一致；
+默认 0.01 m，当前船体缓存使用 1.0 m。该数值不放入只用于解析文件路径的 `resources`。
 complex 继续保持配置的 IK 分支，按环境可行性和表面法向生成初始支撑落脚点与 foot 角度。
 climb 的 joints/feet 配置由对应 Expert 求解。
 
@@ -297,3 +422,108 @@ python3 src/hex_runner/scripts/test_ros_integration.py --backend fake --mode qua
 python3 src/hex_runner/scripts/test_ros_integration.py --backend isaac --mode quad_climb \
   --device cpu --motion-seconds 180 --min-gait-switches 5
 ```
+
+### 仿真分析记录（H5 v2）
+
+新记录使用 `schema_version=2`，不兼容旧 H5。complex 模式仍通过原有
+`recording.enabled` 开关记录；无需增加配置文件。完整采集需要同时运行更新后的
+runner 和 Isaac Gym 后端，再 reset、start，结束后正常退出以排空记录队列。
+
+新增数据：
+
+- `planning/target_pose`、`target_valid`：本周期控制器即时目标机身位姿，
+  使用 `follow_path_index` 索引当前 `body_trajectory_id`；不存在目标时无效。
+- `planning/{support_normal_world,landing_normal_world}`：原落脚点在世界系中的法向，
+  不随机器人转动。未建立落脚点的腿为 NaN。
+- `planning/body_plan_id` 和 `planning_events`：每次真实摆动／支撑规划调用的事件，
+  含唯一 id、机身规划编号、腿掩码、单调时钟起止时间、耗时、成功状态、失败原因、
+  reset 计数及轨迹版本。耗时按整组规划调用计算，包含失败尝试，不是轨迹执行时长。
+- `simulation`：源时间、接收时间、仿真时间和 reset 计数；每腿接触力、磁吸力世界系
+  向量及磁吸力大小；运行时吸附上限、地形静／动摩擦系数和机器人摩擦系数。
+  接触力对 suck/toe/empty 刚体求和；控制器原来的 toe 接触反馈保持原定义。
+  向量均为作用在机器人上的力，机器人对环境的净作用力为两向量和的相反数。
+- H5 属性 `reference_path`、`reference_path_sha256`：记录所用输入轨迹及内容标识。
+
+`simulation` 经 `/hex/sim/diagnostics` 接入，只供记录，不作为控制反馈。
+新增记录沿用异步、有界队列；写盘异常不阻塞控制。
+
+重新采集后，在工作区执行：
+
+```bash
+source devel/setup.zsh
+python3 src/tools/simulation_res_analysis.py
+```
+
+分析参数均位于该脚本顶部：输入路径、执行记录采样步长、IK 分支、前六点数量、时间范围、
+吸附上限、摩擦系数，以及线宽、线型、颜色、字体、尺寸、DPI 等。
+用 `h5_path` 指定文件；设为 `None` 时选择 `data/h5_log` 中最新 H5。
+只接受完整关闭的 v2 记录，并核对必需字段、输入轨迹内容、腿顺序和力上限。
+默认分析上限为 300 N、摩擦系数 0.6，必须与本次仿真一致。
+
+路径比较从 `runner_config_file`（默认 `src/hex_runner/config/complex.yaml`）读取
+`control_dt`，当前为 0.01 s。按整条轨迹的统一时间网格 `0, dt, 2dt, ...` 采样，
+补上精确终点；最后一个间隔可以小于 dt。根据 JSON 中 `bezier_segments` 的累计时长
+定位段，令 `u=(t-段开始时间)/段时长`，直接用控制点计算 SE(3) Bézier 位姿，
+不使用 `dense_poses` 的时间或位姿进行采样或插值，也不进行速度重定时。
+总时长为所有段时长之和；路径曲线横轴仍是 `progress=time_s/总时长`，固定为 0–1。
+CSV 同时保存时间、归一化进度和采样序号，summary 保存控制周期、总时长与采样数。
+
+分析结果按 H5 文件名缓存在 `src/tools/cache/<H5 文件名去扩展名>.pkl`，包括路径比较、
+实际执行的绘图数组和汇总统计。每次运行先读取缓存；命中后直接使用当前绘图设置重绘，
+不再读取 H5 内容、加载机器人/环境体素或重新计算指标。首次计算后先保存缓存，再生成图片，
+方便反复调整颜色、字体、线型和布局。若缓存只包含一种分析，后续仅补算缺少的另一种。
+缓存按文件名复用，不自动比较参数；更换轨迹、控制周期、时间范围、物理参数或计算公式时，
+删除该 H5 对应的缓存文件即可重新计算。逐样本明细 CSV 在计算时生成。
+
+输出分成两个目录（脚本顶部可通过独立全局路径变量修改）：
+
+- `data/simulation_analysis/comparsion`：两条规划路径的逐腿体素指标 CSV、可行点数量统计、
+  体素比较曲线与数量小提琴图，独立 `summary.json`。`mechanical_margin` 直接查体素缓存，
+  不使用 H5 中的实际受力。
+- `data/simulation_analysis/simulation_record`：执行力矩、受力、六分量跟踪、规划事件及统计 CSV，
+  执行分析 PNG/PDF 和独立 `summary.json`。原始 `torque_Nm` 保留正负号，统计和小提琴图
+  使用 `absolute_torque_Nm`；`motor_id` 为驱动节点实际 ID 1–18，H5 中 thigh/knee/ankle
+  三列映射到对应电机，不直接当作电机编号。
+
+小提琴宽度表示纵向数值的密度，仅叠加醒目的红色均值菱形和最小至最大范围线、端点横杠，
+不显示中位数和四分位区间。方差水平标注在各自最大值横杠上方，重叠标签自动向上错开。
+空样本标为 N/A，常量数据画短线。电机横轴只显示腿名和关节名，CSV 保留实际电机 ID。
+电机图纵轴为绝对力矩 N·m；规划图纵轴为 ms，CSV `planning_statistics_ms.csv` 的方差单位
+为 ms²，而汇总中的规划统计仍以 s、s² 为单位。可行点数量不截断到六个，分别展示每腿沿
+Initial、Optimized 整条路径的分布；`selected_count` 仅作为 CSV 中的选点数量诊断。
+
+跟踪图为同一个时间坐标上的双纵轴：左轴位置误差范数（m），右轴 SO(3) 总旋转角误差
+（deg），轴标签及刻度与对应曲线同色，图例统一显示。图中不显示规划值、实际值或 Euler
+分量误差；CSV 中仍保留六分量及原始位姿。RPY 采用固定轴 XYZ 约定
+`R=Rz(yaw)*Ry(pitch)*Rx(roll)`，分段对齐等价欧拉角分支；Euler 分量差不是 SO(3) 总误差。
+
+comparsion 全部六腿曲线，以及执行记录的 normal_force_N、tangential_force_N，采用紧凑
+3×2 布局，去掉腿名标题和纵轴字符串，保留刻度并统一横轴说明；初始／优化曲线图例只出现一次。
+`collision_margin_m` 为每腿四个碰撞球的平均球面净距，即 `mean(ESDF(球心)-半径)`，
+球顺序为 thigh、knee、ankle、ankle_collision。路径比较中再对同一批选中候选取平均；
+执行图使用真实关节角和同步后的真实机身位姿，逐球坐标及净距保存在
+`simulation_record/collision_spheres.csv`，图表名为 `collision_margin_m.png/pdf`。
+该平均值不代表所有球的最小净距。纵轴自动覆盖数据，保留负值和缺失数据断线，
+绘制零净距线及 `epsilon_c=0.005 m` 参考线；body_clearance 同样绘制该参考线。
+参考线只用于绘图，不改变可行性判定。
+净空为身体表面采样点的最小 ESDF 值；不是连续网格之间的精确距离。
+可行候选按路径优化器逐点代价选取最好的六个，各指标对同一组候选取平均。
+`scoring_reference` 默认 `torch`，统一使用 Torch 优化器阈值比较两条路径；
+切换为 `numpy` 使用 NumPy 优化器阈值。当前两者阈值不同，此设置仅影响离线分析实例。
+执行误差比较即时机身目标，位置单位 m、姿态误差单位 deg；异步流按主机单调时间对齐，
+暂停与 reset 分段，超过同步容差的数据不参与对应指标。
+
+净法向作用力 `Fn` 沿支撑点世界法向，正号表示拉力，切向大小为 `Ft`。
+最大承载模型采用 `A=300 N, mu=0.6`：吸附裕量为 `A-max(Fn,0)`，
+摩擦裕量为 `mu*max(A-Fn,0)-Ft`，负值表示超过该模型的承载上限。
+裕量仅评估有效支撑接触；其余样本为缺失值。
+
+
+执行受力图 `simulation_record/force_envelope` 将六腿合并到一张承载包络散点图，以不同颜色
+区分腿名，承载边界和安全区域只绘制一次：
+横轴带符号法向力 Fn（正=拉力），纵轴非负切向力大小 Ft。斜线
+`Ft=mu*(A-Fn)` 与法向上限 `Fn=A` 划分允许区域 `Fn<=A, 0<=Ft<=mu*(A-Fn)`；
+背景绿色为允许区，红色为区外，每个有效支撑接触样本绘成散点，超限点加红色外圈并保留腿色。
+默认参数下边界经过 `(Fn,Ft)=(0,180),(100,120),(300,0)`，散点与边界的纵向差为
+当前法向载荷下的切向承载余量。该图替代单独的裕量时间曲线，具体数值仍保留在
+`forces.csv`，并新增 `valid_contact` 对应样本的 `admissible` 标记。

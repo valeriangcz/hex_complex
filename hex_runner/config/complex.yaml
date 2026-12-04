@@ -12,21 +12,42 @@ feedback_timeout: 0.5
 motor_kp: 100.0
 motor_kd: 1.5
 motor_torque_limit: 27.0
-robot_urdf: package://hex_kinematic/resources/hex_magnetic/urdf/hex_all.urdf
+# robot_urdf: package://hex_kinematic/resources/hex_magnetic/urdf/hex_all.urdf
+robot_urdf: package://hex_kinematic/resources/hex_magnetic/urdf/hex_all_magnetic_colored.urdf
 expert_parameters:
+  env_voxel_scale: 1.0  # 与船体环境缓存的构建分辨率一致，单位 m
   magnetic_attach_above: 0.85  # 六腿统一，高于此比例确认吸附
   magnetic_release_below: 0.05  # 六腿统一，低于此比例确认释放
-  v_max: 0.1
-  w_max: 0.2
-  stance_maxmove_t: 0.2
-  stance_maxmove_w: 0.4
+  v_max: 0.2
+  w_max: 0.4
+  stance_maxmove_t: 0.4
+  stance_maxmove_w: 0.6
 resources:
   body_leg_mesh: package://hex_kinematic/resources/hex_magnetic/body_leg_collision.STL
   body_env_mesh: package://hex_kinematic/resources/hex_magnetic/body_env_collision.STL
-  point_map_file: ${DATA_ROOT}/maps/complex_surface4/complex_surface4_point_map.npz
-  env_cache_file: ${DATA_ROOT}/maps/complex_surface4/env_voxels.npz
+  #自己构造的表面
+  # point_map_file: ${DATA_ROOT}/maps/complex_surface4/complex_surface4_point_map.npz
+  # env_cache_file: ${DATA_ROOT}/maps/complex_surface4/env_voxels.npz
+  # se3_path: package://hex_se3/data/trajectories/optimized_cma_es_torch_path_20261118_191401_619695.json
+
+  # ship_hull_block
+  point_map_file: ${DATA_ROOT}/maps/ship_hull_block/ship_hull_point_map.npz
+  env_cache_file: ${DATA_ROOT}/maps/ship_hull_block/env_voxels.npz
+  se3_path: package://hex_se3/data/trajectories/ship_hull_block_fixed_se3_path_20261204_213319.json
+
+  # point_map_file: ${DATA_ROOT}/maps/blade_block/blade_block_point_map.npz
+  # env_cache_file: ${DATA_ROOT}/maps/blade_block/env_voxels.npz
+  # se3_path: package://hex_se3/data/trajectories/blade_block_fixed_se3_path_20261204_195246.json
+
+  # point_map_file: ${DATA_ROOT}/maps/tower_block/tower_block_point_map.npz
+  # env_cache_file: ${DATA_ROOT}/maps/tower_block/env_voxels.npz
+  # se3_path: package://hex_se3/data/trajectories/tower_block_shortcut_fixed_se3_path_20261203_121305.json
+
+  # point_map_file: ${DATA_ROOT}/maps/pipes/pipes_point_map.npz
+  # env_cache_file: ${DATA_ROOT}/maps/pipes/env_voxels.npz
+  # se3_path: package://hex_se3/data/trajectories/pipes_fixed_se3_path_20261204_112731.json
+
   robot_cache_dir: ${DATA_ROOT}/robots/hex_magnetic
-  se3_path: package://hex_se3/data/trajectories/optimized_cma_es_torch_path_20261118_191401_619695.json
 initial_state:
   # 原始路标点索引，从 0 开始；与 pose 二选一，由 ExpertComplex 解析。
   waypoint_index: 0

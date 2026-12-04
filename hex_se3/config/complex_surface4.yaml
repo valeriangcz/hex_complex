@@ -2,6 +2,9 @@ workspace_root: ../../..
 map_config: src/map_robot_voxles/config/complex_surface4.yaml
 robot_config: src/map_robot_voxles/config/hex_magnetic.yaml
 output_dir: src/hex_se3/data/trajectories
+initial_pose:
+  xyz: [-0.03, 2.245, 1.603]  # 机器人原点的世界坐标，单位：米
+  rpy_deg: [88.0, 0.3, -80.0]  # roll、pitch、yaw，单位：度；R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
 optimizer:
   presample_count: 51
   sampling_rho_interval: 0.02

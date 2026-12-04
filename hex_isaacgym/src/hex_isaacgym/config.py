@@ -3,6 +3,7 @@
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
+from numbers import Real
 
 import numpy as np
 import yaml
@@ -59,6 +60,12 @@ class BackendConfig:
     terrain_type: str = "mesh"
     camera_follow_robot: bool = False
     camera_offset: tuple = (0.9, 1.0, 0.6)
+    follow_camera_enabled: bool = False
+    follow_camera_offset: tuple = (0.3, -1.2, -0.1)
+    follow_camera_width: int = 640
+    follow_camera_height: int = 480
+    follow_camera_fps: float = 25.0
+    follow_camera_horizontal_fov: float = 75.0
 
     @property
     def control_dt(self):
@@ -71,9 +78,13 @@ class BackendConfig:
         terrain = dict(data.pop("terrain", {}))
         control = dict(data.pop("control", {}))
         asset = dict(data.pop("asset", {}))
+        if "robot_urdf" in asset:
+            raise ValueError("asset.robot_urdf has moved to the runner config; "
+                             "the simulator reads robot_urdf from to_sim_info")
         viewer = dict(data.pop("viewer", {}))
+        follow_camera = dict(data.pop("follow_camera", {}))
         flat = {
-            "robot_urdf": resolve_resource(asset.pop("robot_urdf"), base=base),
+            "robot_urdf": None,
             "map_mesh": None,
             "terrain_type": terrain.pop("type", "mesh"),
             "isaacgym_python": data.pop("isaacgym_python", None),
@@ -93,16 +104,28 @@ class BackendConfig:
             "self_collisions": asset.pop("self_collisions", 0),
             "camera_follow_robot": viewer.pop("follow_robot", False),
             "camera_offset": tuple(viewer.pop("camera_offset", (0.9, 1.0, 0.6))),
+            "follow_camera_enabled": follow_camera.pop("enabled", False),
+            "follow_camera_offset": tuple(follow_camera.pop("camera_offset", (0.3, -1.2, -0.1))),
+            "follow_camera_width": follow_camera.pop("width", 640),
+            "follow_camera_height": follow_camera.pop("height", 480),
+            "follow_camera_fps": follow_camera.pop("fps", 25.0),
+            "follow_camera_horizontal_fov": follow_camera.pop("horizontal_fov", 75.0),
         }
         mesh = terrain.pop("map_mesh", None)
         if mesh is not None:
             flat["map_mesh"] = resolve_resource(mesh, base=base)
-        unknown = {"root": data, "sim": sim, "terrain": terrain, "control": control, "asset": asset, "viewer": viewer}
+        unknown = {"root": data, "sim": sim, "terrain": terrain, "control": control,
+                   "asset": asset, "viewer": viewer, "follow_camera": follow_camera}
         unknown = {name: values for name, values in unknown.items() if values}
         if unknown:
             raise ValueError("unknown backend configuration keys: {}".format(unknown))
         if overrides:
             flat.update({key: value for key, value in overrides.items() if value is not None})
+        if flat["robot_urdf"] is None:
+            raise ValueError("robot_urdf must be supplied from to_sim_info; "
+                             "use SimulationConfig.from_yaml, or pass robot_urdf in overrides "
+                             "for a standalone BackendConfig")
+        flat["robot_urdf"] = resolve_resource(flat["robot_urdf"], base=base)
         if flat["isaacgym_python"] is not None:
             flat["isaacgym_python"] = Path(flat["isaacgym_python"]).expanduser().resolve()
         config = cls(**flat)
@@ -121,9 +144,25 @@ class BackendConfig:
     def validate(self):
         if type(self.camera_follow_robot) is not bool:
             raise ValueError("viewer.follow_robot must be a boolean")
-        offset = np.asarray(self.camera_offset,dtype=float)
-        if offset.shape != (3,) or not np.isfinite(offset).all() or np.linalg.norm(offset) <= 1e-8:
-            raise ValueError("viewer.camera_offset must contain three finite values with nonzero length")
+        if type(self.follow_camera_enabled) is not bool:
+            raise ValueError("follow_camera.enabled must be a boolean")
+        for name, value in (("viewer.camera_offset", self.camera_offset),
+                            ("follow_camera.camera_offset", self.follow_camera_offset)):
+            offset = np.asarray(value, dtype=float)
+            if offset.shape != (3,) or not np.isfinite(offset).all() or np.linalg.norm(offset) <= 1e-8:
+                raise ValueError("{} must contain three finite values with nonzero length".format(name))
+        for name in ("width", "height"):
+            value = getattr(self, "follow_camera_" + name)
+            if type(value) is not int or value <= 0:
+                raise ValueError("follow_camera.{} must be a positive integer".format(name))
+        if (not isinstance(self.follow_camera_fps, Real) or isinstance(self.follow_camera_fps, bool)
+                or not np.isfinite(self.follow_camera_fps) or self.follow_camera_fps <= 0):
+            raise ValueError("follow_camera.fps must be finite and positive")
+        if (not isinstance(self.follow_camera_horizontal_fov, Real)
+                or isinstance(self.follow_camera_horizontal_fov, bool)
+                or not np.isfinite(self.follow_camera_horizontal_fov)
+                or not 0 < self.follow_camera_horizontal_fov < 180):
+            raise ValueError("follow_camera.horizontal_fov must be between 0 and 180 degrees")
         if self.terrain_type not in ("mesh", "plane"):
             raise ValueError("terrain.type must be mesh or plane")
         if self.terrain_type == "mesh" and self.map_mesh is None:
@@ -156,13 +195,13 @@ class SimulationConfig:
         return robot_leg_names(self.backend.robot_urdf)
 
     @staticmethod
-    def _initial_values(filename, expected_legs=None, expected_urdf=None):
-        document = read_sim_info(filename)
+    def _initial_values(document, expected_legs=None, expected_urdf=None):
         legs = tuple(document.get("leg_names", LEG_NAMES))
         if legs not in (LEG_NAMES, QUAD_LEG_NAMES) or (expected_legs is not None and legs != tuple(expected_legs)):
             raise ValueError("initial state leg names do not match backend")
         if expected_urdf is not None and resolve_resource(document["robot_urdf"]) != expected_urdf:
-            raise ValueError("initial state URDF does not match backend")
+            raise ValueError("initial state URDF does not match the loaded backend; "
+                             "restart the simulator after changing robot_urdf")
         initial = document["initial_state"]
         if np.asarray(initial["q"]).shape != (len(legs), 4) or np.asarray(initial["magnetic"]).shape != (len(legs),):
             raise ValueError("initial state arrays do not match leg names")
@@ -175,9 +214,14 @@ class SimulationConfig:
     def from_yaml(cls, filename, device=None, to_sim_info=None):
         if to_sim_info is None:
             raise ValueError("to_sim_info must point to the file generated by runner")
-        backend = BackendConfig.from_yaml(filename,overrides={"device": device})
         source = Path(to_sim_info).expanduser().resolve()
-        return cls(backend=backend,to_sim_info=source,**cls._initial_values(source, robot_leg_names(backend.robot_urdf), backend.robot_urdf))
+        # Read once so model selection and initial state come from the same handoff.
+        document = read_sim_info(source)
+        robot_urdf = resolve_resource(document["robot_urdf"])
+        backend = BackendConfig.from_yaml(filename, overrides={"device": device, "robot_urdf": robot_urdf})
+        return cls(backend=backend,to_sim_info=source,
+                   **cls._initial_values(document, robot_leg_names(backend.robot_urdf)))
 
     def reload_initial_state(self):
-        return replace(self,**self._initial_values(self.to_sim_info, self.leg_names, self.backend.robot_urdf))
+        return replace(self,**self._initial_values(read_sim_info(self.to_sim_info),
+                                                 self.leg_names, self.backend.robot_urdf))

@@ -48,6 +48,9 @@ class RunnerNode:
                              PoseStamped if config.pose_source == "se3" else Float64MultiArray,
                              self._pose if config.pose_source == "se3" else self._gravity, queue_size=1),
             rospy.Subscriber("hex/cmd_vel", Twist, self._velocity, queue_size=1)]
+        if self.recorder is not None:
+            self.subscribers.append(rospy.Subscriber("hex/sim/diagnostics", DiagnosticArray,
+                                                     self._simulation, queue_size=20))
         self.services = [rospy.Service("hex/runner/" + action, Trigger,
                          lambda request, operation=action: self._operation(operation))
                          for action in ("reset", "start", "pause", "disable_actuators", "release_magnets")]
@@ -140,6 +143,30 @@ class RunnerNode:
             return direction / np.linalg.norm(direction), True
         self._update("gravity", decode, message)
 
+    def _simulation(self, message):
+        """Copy simulator diagnostics to H5 only; never feed physics into control."""
+        recorder = getattr(self, 'recorder', None)
+        if recorder is None or not recorder.active:
+            return
+        try:
+            for status in message.status:
+                if status.name != 'hex_sim':
+                    continue
+                raw = {entry.key: json.loads(entry.value) for entry in status.values}
+                if tuple(raw['leg_names']) != tuple(self.config.leg_names):
+                    raise ValueError('simulation leg order differs from runner')
+                from .recording import SCHEMAS
+                values = dict(stamp_ns=message.header.stamp.to_nsec(), received_ns=time.monotonic_ns())
+                for field in SCHEMAS['simulation']:
+                    if field in values:
+                        continue
+                    shape = SCHEMAS['simulation'][field][1]
+                    value = finite(raw[field], shape)
+                    values[field] = value.item() if not shape else value
+                recorder.submit([('simulation', values)])
+        except Exception as exc:
+            recorder.fail('simulation capture: ' + str(exc))
+
     def _snapshot(self, now):
         return self.cache.snapshot(now, self.config.feedback_timeout, self.config.pose_source)
 
@@ -161,10 +188,15 @@ class RunnerNode:
             rospy.logwarn_throttle(1.0, "invalid velocity: %s", error)
 
     def tick(self):
+        recorder = getattr(self, 'recorder', None)
+        expert = getattr(self.runner.adapter, 'expert', None)
+        if expert is not None and hasattr(expert, 'planning_events'):
+            expert.record_planning = recorder is not None and recorder.active
+            if not expert.record_planning:
+                expert.planning_events.clear()
         now = time.monotonic()
         feedback, reason, ages = self._snapshot(now)
         command = self.runner.tick(feedback, reason)
-        recorder = getattr(self, 'recorder', None)
         if recorder is not None and recorder.active:
             try:
                 recorder.tick(self.runner, self.runner.adapter.planning_snapshot(), rospy.Time.now().to_nsec())

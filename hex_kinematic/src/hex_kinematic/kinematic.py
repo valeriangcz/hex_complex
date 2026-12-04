@@ -263,6 +263,39 @@ class Kinematic:
         pos[:,2]=self.l2*sin(q2)
 
 
+    def ForwardKinCollisionSpheres(self,joints):
+        """Return all four collision-sphere centers per leg, in meters.
+
+        ``joints`` is finite, shape ``(num_legs, 3)`` or ``(num_legs, 4)``,
+        in ``self.leg_names`` order, with angles in radians. The optional
+        fourth joint does not affect these spheres. Returns a dict with
+        ``centers_B`` (each leg's base frame) and ``centers_R`` (body frame),
+        both float64 arrays of shape ``(num_legs, 4, 3)``. Sphere order is
+        ``thigh, knee, ankle, ankle_collision``.
+
+        Uses the analytic four-sphere layout of hex_all.urdf: thigh at the
+        knee joint, knee at the l2 midpoint, ankle at the ankle joint, and
+        ankle_collision at the l3 midpoint. Custom lengths keep this layout.
+        No URDF is required; URDF collision changes are not read automatically.
+        """
+        joints = np.asarray(joints,dtype=np.float64)
+        if joints.shape not in ((self.num_legs,3),(self.num_legs,4)) or not np.isfinite(joints).all():
+            raise ValueError("joints must be a finite array with shape (num_legs, 3) or (num_legs, 4)")
+        q1,q2,q3 = joints[:,:3].T
+        c1,s1 = np.cos(q1),np.sin(q1)
+        c2,s2 = np.cos(q2),np.sin(q2)
+        c23,s23 = np.cos(q2+q3),np.sin(q2+q3)
+        knee = np.column_stack((self.l1*c1,self.l1*s1,np.zeros(self.num_legs)))
+        knee_to_ankle = self.l2*np.column_stack((c2*c1,c2*s1,s2))
+        ankle = knee+knee_to_ankle
+        ankle_to_foot = self.l3*np.column_stack((c23*c1,c23*s1,s23))
+        centers_B = np.stack((knee,knee+0.5*knee_to_ankle,
+                              ankle,ankle+0.5*ankle_to_foot),axis=1)
+        centers_R = self._B2R(
+            centers_B.reshape(-1,3).T,np.repeat(np.arange(self.num_legs),4)
+        ).T.reshape(self.num_legs,4,3)
+        return {"centers_B":centers_B,"centers_R":centers_R}
+
     def Get_X_B3(self,joints:np.ndarray)->np.ndarray:
         """joints:[batch_size,3] directions:[batch_size,3]
         获取连杆3的x轴B系下的方向向量"""

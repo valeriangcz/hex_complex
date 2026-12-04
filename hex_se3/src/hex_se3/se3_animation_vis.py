@@ -39,7 +39,9 @@ LEG_COLORS = (
 DEFAULT_MAP_STL = str(
     package_resource("map_robot_voxles", "resources/maps/complex_surface4.STL")
 )
-
+# DEFAULT_MAP_STL = str(
+#     package_resource("map_robot_voxles", "resources/maps/ship_hull_for_view.STL")
+# )
 
 def load_se3_path_json(path):
     """Load optimized or teleop paths through the shared trajectory reader."""

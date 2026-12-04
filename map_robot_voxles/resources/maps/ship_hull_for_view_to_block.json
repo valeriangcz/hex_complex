@@ -1,0 +1,100 @@
+{
+  "description": "Transform the complete ship hull into the planning block coordinate frame without changing the planning data.",
+  "units": "meters",
+  "source": {
+    "file": "ship_hull_for_view.STL",
+    "sha256": "9f7ca205404dda228a9e00481fe3473903802464e1313276a9faadcdcc0f4306"
+  },
+  "reference": {
+    "file": "ship_hull_block.STL",
+    "sha256": "c05f322aafcff9a81c14ea4cdf5e07126d64d4c86e7fd8787bc4cec12c8cebc1"
+  },
+  "aligned": {
+    "file": "ship_hull_for_view_aligned.STL",
+    "sha256": "5adf0d784ae9310684a6917c8c6978cdaf4efc7559a00abdd5654dd460b671de"
+  },
+  "convention": "p_block = T_block_from_view @ [p_view.x, p_view.y, p_view.z, 1]",
+  "T_block_from_view": [
+    [
+      1.0,
+      0.0,
+      0.0,
+      -44.44106483459473
+    ],
+    [
+      0.0,
+      1.0,
+      0.0,
+      -20.853167057037354
+    ],
+    [
+      0.0,
+      0.0,
+      1.0,
+      -0.05000782012939453
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "method": "Triangle edge-length correspondences, rigid hypotheses and robust median translation of shared vertices. Fitted rotation is negligible; no rotation or scale is applied.",
+  "verification": {
+    "original_face_count": 23088,
+    "aligned_face_count": 23088,
+    "source_bounds_m": [
+      [
+        11.975929260253906,
+        11.975930213928223,
+        0.6220231056213379
+      ],
+      [
+        52.68257141113281,
+        35.60914611816406,
+        14.873259544372559
+      ]
+    ],
+    "aligned_bounds_m": [
+      [
+        -32.46513366699219,
+        -8.877237319946289,
+        0.5720152854919434
+      ],
+      [
+        8.241506576538086,
+        14.755979537963867,
+        14.823251724243164
+      ]
+    ],
+    "reference_bounds_m": [
+      [
+        0.021863222122192383,
+        0.6659772396087646,
+        0.8713483810424805
+      ],
+      [
+        8.240925788879395,
+        5.212683200836182,
+        14.823203086853027
+      ]
+    ],
+    "reference_vertex_count": 9844,
+    "shared_vertex_tolerance_m": 1e-05,
+    "shared_vertex_count": 6914,
+    "shared_vertex_rms_m": 1.3717426113371913e-06,
+    "reference_vertex_to_aligned_surface_quantiles": {
+      "0": 0.0,
+      "0.5": 7.165784413691689e-07,
+      "0.9": 0.0017022949301430793,
+      "0.95": 0.002688967755397445,
+      "0.99": 0.004997167345881788,
+      "1.0": 0.009914710629406836
+    },
+    "trajectory": "src/hex_se3/data/trajectories/ship_hull_block_shortcut_fixed_se3_path_20261202_172558.json",
+    "trajectory_checked_points": 128,
+    "trajectory_distance_change_max_m": 0.004877056774816868
+  },
+  "notes": "The two source STLs have different tessellation/geometry at some surfaces. Residual millimeter-scale differences are retained, not deformed away."
+}
