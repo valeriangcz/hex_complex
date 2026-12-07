@@ -19,6 +19,7 @@ from spatialmath import SE3
 
 from map_robot_voxles.resources import package_resource
 from map_robot_voxles import HexState
+from .runtime import validate_branches_index
 from .trajectory_io import (
     PoseSeries, TrajectoryDocument as SE3PathData, load_trajectory,
     parse_pose_block as _parse_pose_block,
@@ -119,13 +120,16 @@ def classify_feasibility(
     body_collision_free: np.ndarray,
     leg_feasible: np.ndarray,
     min_landing_per_leg: int = 3,
+    *, branches_index=None,
 ) -> FeasibilityStatus:
     """Collapse the planner masks into strong/weak/invalid display state."""
     body_valid = bool(np.asarray(body_collision_free, dtype=bool).all())
     mask = np.asarray(leg_feasible, dtype=bool)
     if mask.ndim != 3 or mask.shape[0] != 6:
         raise ValueError("leg_feasible must have shape (6, landing_count, branches)")
-    counts = tuple(int(value) for value in mask.any(axis=-1).sum(axis=1))
+    feasible = (mask.any(axis=-1) if branches_index is None else
+                mask[np.arange(6), :, validate_branches_index(branches_index)])
+    counts = tuple(int(value) for value in feasible.sum(axis=1))
     if body_valid and all(value >= min_landing_per_leg for value in counts):
         level = "strong"
     elif body_valid and all(value >= 1 for value in counts):
@@ -205,16 +209,19 @@ class SE3PathVisualizer:
         self._landing_actors: list[Any] = []
         self._body_surface_R, self._leg_surfaces_R = self._robot_surfaces_R()
 
-    def _robot_surfaces_R(self) -> tuple[np.ndarray, list[np.ndarray]]:
+    def _robot_surfaces_R(self, *, branches_index=None) -> tuple[np.ndarray, list[np.ndarray]]:
         robot = self.hex_state.robot_voxels
         body_voxels = robot.body_voxels
         body_surface = _surface_flat_indices(body_voxels, body_voxels.esdf_flat_for_env <= 0.0)
         body_points = np.asarray(body_voxels.center[body_surface], dtype=np.float64)
         within_force = robot.leg_voxels.mechanical_margin >= 90.0
         within_radius = np.linalg.norm(robot.leg_voxels.center, axis=1) >= 0.14
+        branches = None if branches_index is None else validate_branches_index(branches_index)
         legs: list[np.ndarray] = []
         for leg_index in range(6):
-            reachable = robot.robot_reachable_legs[..., leg_index].any(axis=1)
+            reachable = (robot.robot_reachable_legs[..., leg_index].any(axis=1)
+                         if branches is None else
+                         robot.robot_reachable_legs[:, branches[leg_index], leg_index].copy())
             reachable &= within_force & within_radius
             surface = _surface_flat_indices(robot.leg_voxels, reachable)
             points_B = robot.leg_voxels.center[surface]

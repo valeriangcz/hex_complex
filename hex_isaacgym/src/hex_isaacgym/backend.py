@@ -78,7 +78,7 @@ class IsaacGymBackend:
         params = self.gymapi.SimParams()
         params.dt = float(self.config.physics_dt)
         params.substeps = int(self.config.substeps)
-        params.up_axis = self.gymapi.UP_AXIS_Z
+        params.up_axis = self.gymapi.UP_AXIS_Y
         params.gravity = self.gymapi.Vec3(*self.config.gravity)
         params.use_gpu_pipeline = use_gpu
         params.physx.use_gpu = use_gpu
@@ -358,6 +358,31 @@ class IsaacGymBackend:
             self._follow_camera = None
             raise RuntimeError("failed to create Isaac Gym follow camera (check graphics device)")
 
+    def _update_follow_camera(self):
+        """Look at the robot origin using the configured world-space up vector."""
+        camera, target = self._camera_view(self.config.follow_camera_offset)
+        forward = target - camera
+        forward /= np.linalg.norm(forward)
+        up = np.asarray(self.config.follow_camera_up_vector, dtype=float)
+        up = up / np.max(np.abs(up))
+        up /= np.linalg.norm(up)
+        left = np.cross(up, forward)
+        if np.linalg.norm(left) < 1e-8:
+            # At the pole, choose the world axis least aligned with the view.
+            up = np.eye(3)[np.argmin(np.abs(forward))]
+            left = np.cross(up, forward)
+        left /= np.linalg.norm(left)
+        up = np.cross(forward, left)
+        # Isaac Gym camera axes are +X forward, +Y left, +Z up.
+        transform = np.eye(4)
+        transform[:3, :3] = np.column_stack((forward, left, up))
+        transform[:3, 3] = camera
+        position, quaternion = transform_to_xyzw(transform)
+        pose = self.gymapi.Transform(
+            self.gymapi.Vec3(*position), self.gymapi.Quat(*quaternion),
+        )
+        self.gym.set_camera_transform(self._follow_camera, self.env, pose)
+
     def take_follow_camera_frame(self):
         """Consume the latest ``(sim_time, RGB uint8 image)`` or return None."""
         self._require_open()
@@ -620,13 +645,7 @@ class IsaacGymBackend:
             if self.config.camera_follow_robot:
                 self._update_viewer_camera()
         if camera_due:
-            camera, target = self._camera_view(self.config.follow_camera_offset)
-            # Z-up look-at keeps the image upright in the world while the
-            # position offset follows the robot's complete rotation.
-            self.gym.set_camera_location(
-                self._follow_camera, self.env,
-                self.gymapi.Vec3(*camera), self.gymapi.Vec3(*target),
-            )
+            self._update_follow_camera()
         self.gym.step_graphics(self.sim)
         if camera_due:
             self.gym.render_all_camera_sensors(self.sim)

@@ -45,6 +45,7 @@ from map_robot_voxles.hex_state_torch import (
     se3_inverse, se3_geodesic, se3_bezier,
 )
 from .trajectory_io import load_trajectory
+from map_robot_voxles.cache_tools import DEFAULT_BRANCHES_INDEX, validate_branches_index
 # from .env_robot_voxles_torch import (
 
 # )
@@ -92,7 +93,8 @@ class TrajectorySampleGrid:
 
 class PostProcessTorch:
     def __init__(self, se3_path_file, torch_hex, opt_cfg=None, *, hard_check=None,
-                 output_dir=None):
+                 output_dir=None, branches_index=DEFAULT_BRANCHES_INDEX):
+        self.branches_index = validate_branches_index(branches_index)
         if not isinstance(torch_hex, HexStateTorch):
             raise TypeError("torch_hex must be HexStateTorch; construct it with from_files or RobotVoxelData")
         self.se3_path = []
@@ -105,6 +107,9 @@ class PostProcessTorch:
         self.opt_cfg = opt_cfg or OptCfgTorch()
         self.hard_check = hard_check
         self.torch_hex = torch_hex
+        self._torch_branches_index = torch.tensor(
+            self.branches_index, device=torch_hex.device, dtype=torch.long,
+        )
         self.output_dir = None if output_dir is None else Path(output_dir).expanduser().resolve()
         if opt_cfg is None:
             self.opt_cfg.torch_precision = "float64" if torch_hex.dtype == torch.float64 else "mixed"
@@ -141,7 +146,7 @@ class PostProcessTorch:
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         body = np.asarray(body, dtype=bool)
-        counts = np.asarray(legs, dtype=bool).any(axis=-1).sum(axis=-1)
+        counts = np.asarray(legs, dtype=bool)[np.arange(6), :, self.branches_index].sum(axis=-1)
         diagnostics = {
             "context": context, "xyz": pose.t.tolist(),
             "body_valid": bool(body.all()),
@@ -691,7 +696,7 @@ class PostProcessTorch:
         _, poses = self._SampleTrajectory(self.se3_ctrl_poses, sample_grid)
         rows = scorer.GetRobotFeasiCostPointsBatch(
             np.asarray([pose.A for pose in poses]), workers=self.opt_cfg.torch_query_workers)
-        return scorer.prepare_candidates(rows)
+        return scorer.prepare_candidates(rows, branches_index=self._torch_branches_index)
 
     @torch.inference_mode()
     def TrajectoryCostBatch(self, controls, candidates, sample_grid, *, _grid=None):
@@ -706,7 +711,11 @@ class PostProcessTorch:
         if controls.ndim != 4 or controls.shape[1:] != (4*self.se3_segment_nums, 4, 4):
             raise ValueError("controls must have shape (P,4*segments,4,4)")
         if not isinstance(candidates, PreparedCandidates):
-            candidates = scorer.prepare_candidates(candidates)
+            candidates = scorer.prepare_candidates(candidates, branches_index=self._torch_branches_index)
+        # The postprocessor's configured branches also apply to caller-prepared rows.
+        candidates = PreparedCandidates(
+            candidates.indices, candidates.branches, candidates.valid, self._torch_branches_index,
+        )
         times, indices, parameters = self._grid_tensors(sample_grid) if _grid is None else _grid
         if len(candidates.indices) != len(times) or candidates.indices.device != scorer.device:
             raise ValueError("candidate rows/device do not match trajectory samples")

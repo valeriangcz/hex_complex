@@ -4,7 +4,28 @@ import hashlib
 import json
 from pathlib import Path
 
+import numpy as np
 import yaml
+
+
+DEFAULT_BRANCHES_INDEX = (1, 1, 1, 1, 1, 1)
+
+
+def validate_branches_index(values=DEFAULT_BRANCHES_INDEX):
+    """Return six integer IK branches in LB, LF, LM, RB, RF, RM order."""
+    message = (
+        "branches_index must contain six integer branch indices (0 or 1), "
+        "in LB, LF, LM, RB, RF, RM order"
+    )
+    try:
+        branches = np.asarray(values)
+        if (branches.shape != (6,) or branches.dtype.kind not in "iu"
+                or any(isinstance(value, (bool, np.bool_)) for value in values)
+                or not np.isin(branches, (0, 1)).all()):
+            raise ValueError(message)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    return branches.astype(np.intp, copy=True)
 
 
 def sha256(path):

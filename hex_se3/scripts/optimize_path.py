@@ -46,9 +46,13 @@ def main():
         )
         post = PostProcessTorch(
             args.path, scorer, torch_options, output_dir=output_dir,
+            branches_index=config["branches_index"],
         )
     else:
-        post = PostProcess(args.path, state, options, output_dir=output_dir)
+        post = PostProcess(
+            args.path, state, options, output_dir=output_dir,
+            branches_index=config["branches_index"],
+        )
     post.ShortCutPath()
     post.GetCtrlPoes()
     if args.shortcut_only:

@@ -1,0 +1,23 @@
+workspace_root: ../../..
+map_config: src/map_robot_voxles/config/two_walls.yaml
+robot_config: src/map_robot_voxles/config/hex_magnetic.yaml
+output_dir: src/hex_se3/data/trajectories
+# 各腿的 IK 分支索引（0 或 1），用于标注、后处理和静态显示，顺序为 LB LF LM RB RF RM。
+#1代表q3是负值，0代表q3是正值
+branches_index: [1, 1, 1, 0, 0, 0]
+initial_pose:
+  xyz: [-0.03, 0.245, 0.0]  # 机器人原点的世界坐标，单位：米
+  rpy_deg: [0.0, 0.0, 0.0]  # roll、pitch、yaw，单位：度；R = Rz(yaw) @ Ry(pitch) @ Rx(roll)
+optimizer:
+  presample_count: 51
+  sampling_rho_interval: 0.02
+  sampling_phi_interval: 0.06981317007977318
+  max_retraction_iterations: 2
+  optimizer_max_iterations: 2
+  optimizer_max_function_evaluations: 64
+torch_optimizer:
+  torch_precision: mixed
+  torch_population_chunk_size: 8
+  torch_pose_chunk_size: 64
+  cma_max_generations: 20
+  max_retraction_iterations: 10

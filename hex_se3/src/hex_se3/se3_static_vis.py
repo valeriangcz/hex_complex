@@ -19,6 +19,7 @@ from spatialmath import SE3
 
 from map_robot_voxles.resources import package_resource
 from map_robot_voxles import HexState
+from .runtime import DEFAULT_BRANCHES_INDEX, validate_branches_index
 from .se3_animation_vis import (
     DEFAULT_MAP_STL, GREEN, YELLOW, RED, LEG_COLORS,
     SE3PathVisualizer, _parse_pose_block, classify_feasibility,
@@ -197,7 +198,9 @@ def load_paths() -> tuple[StaticPath, ...]:
 class SE3StaticVisualizer:
     """共享一个环境的静态场景；build_scene 可用于离屏检查。"""
 
-    def __init__(self, paths: tuple[StaticPath, ...], hex_state: HexState) -> None:
+    def __init__(self, paths: tuple[StaticPath, ...], hex_state: HexState,
+                 *, branches_index=DEFAULT_BRANCHES_INDEX) -> None:
+        self.branches_index = validate_branches_index(branches_index)
         self.paths = paths
         self.hex_state = hex_state
         self.pointmap = hex_state.env_pointsmap_voxels
@@ -207,9 +210,9 @@ class SE3StaticVisualizer:
         self._body_surface_R = np.empty((0, 3))
         self._leg_surfaces_R: list[np.ndarray] = []
         if any(path.selections for path in paths):
-            # 此几何方法仅依赖 self.hex_state，与动画查看器保持相同筛选规则。
+            # 复用体素表面提取，并按配置选取各腿的 IK 分支。
             self._body_surface_R, self._leg_surfaces_R = (
-                SE3PathVisualizer._robot_surfaces_R(self)
+                SE3PathVisualizer._robot_surfaces_R(self, branches_index=self.branches_index)
             )
 
     def _cloud(self, name: str, points: np.ndarray, **style: Any) -> None:
@@ -277,11 +280,14 @@ class SE3StaticVisualizer:
         color = "gray"
         try:
             _, landing_idx, body_mask, leg_mask = self.hex_state.RobotFeasiCheck(pose)
-            status = classify_feasibility(body_mask, leg_mask, MIN_LANDING_PER_LEG)
+            status = classify_feasibility(
+                body_mask, leg_mask, MIN_LANDING_PER_LEG,
+                branches_index=self.branches_index,
+            )
             landing_idx = np.asarray(landing_idx, dtype=np.int64)
-            leg_mask = np.asarray(leg_mask, dtype=bool)
+            leg_mask = np.asarray(leg_mask, dtype=bool)[np.arange(6), :, self.branches_index]
             # 提前计算全部落脚点，若数据有误则不绘制部分结果。
-            landings = [self.pointmap.landing_points[landing_idx[mask.any(axis=-1)]]
+            landings = [self.pointmap.landing_points[landing_idx[mask]]
                         for mask in leg_mask]
             color = {"strong": GREEN, "weak": YELLOW, "invalid": RED}[status.level]
             message = (f"{prefix}: {status.level}; body="
@@ -427,9 +433,10 @@ def main(argv=None):
     elif args.source is not None or args.indices is not None:
         parser.error("--source and --indices require --path")
     paths = load_paths()
-    state, map_config, _ = build_hex_state(load_scene_config(args.config))
+    config = load_scene_config(args.config)
+    state, map_config, _ = build_hex_state(config)
     MAP_STL = resolve_path(map_config, map_config["source_mesh"])
-    run_viewer(SE3StaticVisualizer(paths, state))
+    run_viewer(SE3StaticVisualizer(paths, state, branches_index=config["branches_index"]))
 
 
 if __name__ == "__main__":

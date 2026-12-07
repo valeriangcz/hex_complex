@@ -29,7 +29,8 @@ def main():
         series = document.sample_bezier(args.curve_dt)
     else:
         series = document.dense
-    state, map_config, _ = build_hex_state(load_scene_config(args.config))
+    config = load_scene_config(args.config)
+    state, map_config, _ = build_hex_state(config)
     map_stl = resolve_path(map_config, map_config['source_mesh'])
     if args.mode == 'animation':
         if args.source in ('teleop', 'waypoints'):
@@ -52,7 +53,9 @@ def main():
         static.MAP_STL = map_stl
         if args.stride is not None:
             static.ENV_LANDING_STRIDE = args.stride
-        static.run_viewer(static.SE3StaticVisualizer((path,), state))
+        static.run_viewer(static.SE3StaticVisualizer(
+            (path,), state, branches_index=config["branches_index"],
+        ))
 
 
 if __name__ == '__main__':

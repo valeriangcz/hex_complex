@@ -66,6 +66,7 @@ class BackendConfig:
     follow_camera_height: int = 480
     follow_camera_fps: float = 25.0
     follow_camera_horizontal_fov: float = 75.0
+    follow_camera_up_vector: tuple = (0.0, 0.0, 1.0)
 
     @property
     def control_dt(self):
@@ -110,6 +111,7 @@ class BackendConfig:
             "follow_camera_height": follow_camera.pop("height", 480),
             "follow_camera_fps": follow_camera.pop("fps", 25.0),
             "follow_camera_horizontal_fov": follow_camera.pop("horizontal_fov", 75.0),
+            "follow_camera_up_vector": tuple(follow_camera.pop("up_vector", (0.0, 0.0, 1.0))),
         }
         mesh = terrain.pop("map_mesh", None)
         if mesh is not None:
@@ -151,6 +153,9 @@ class BackendConfig:
             offset = np.asarray(value, dtype=float)
             if offset.shape != (3,) or not np.isfinite(offset).all() or np.linalg.norm(offset) <= 1e-8:
                 raise ValueError("{} must contain three finite values with nonzero length".format(name))
+        up = np.asarray(self.follow_camera_up_vector, dtype=float)
+        if up.shape != (3,) or not np.isfinite(up).all() or not np.any(up):
+            raise ValueError("follow_camera.up_vector must contain three finite values with nonzero length")
         for name in ("width", "height"):
             value = getattr(self, "follow_camera_" + name)
             if type(value) is not int or value <= 0:

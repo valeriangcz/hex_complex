@@ -47,6 +47,10 @@ resources:
   # env_cache_file: ${DATA_ROOT}/maps/pipes/env_voxels.npz
   # se3_path: package://hex_se3/data/trajectories/pipes_fixed_se3_path_20261204_112731.json
 
+  point_map_file: ${DATA_ROOT}/maps/two_walls/two_walls_point_map.npz
+  env_cache_file: ${DATA_ROOT}/maps/two_walls/env_voxels.npz
+  se3_path: package://hex_se3/data/trajectories/two_walls_fixed_se3_path_20261207_071942.json  
+
   robot_cache_dir: ${DATA_ROOT}/robots/hex_magnetic
 initial_state:
   # 原始路标点索引，从 0 开始；与 pose 二选一，由 ExpertComplex 解析。
@@ -69,9 +73,9 @@ initial_state:
     lf: 1
     lm: 1
     lb: 1
-    rf: 1
-    rm: 1
-    rb: 1
+    rf: 0
+    rm: 0
+    rb: 0
   magnetic:
     lf: true
     lm: false

@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation
 from spatialmath import SE3
 
 from map_robot_voxles import HexState
+from .runtime import DEFAULT_BRANCHES_INDEX, validate_branches_index
 from map_robot_voxles.visualization import ActorLayer
 
 
@@ -73,8 +74,10 @@ class KeyboardPoseLabeler:
         *,
         output_dir: str,
         environment_stl_path: str,
+        branches_index=DEFAULT_BRANCHES_INDEX,
     ):
         """绑定 HexState 和可视化参数，并提前创建 PyVista 几何对象。"""
+        self.branches_index = validate_branches_index(branches_index)
         self.hex_state = hex_state
         self.pointmap = hex_state.env_pointsmap_voxels
         self.state = PoseTeleopState()
@@ -212,7 +215,7 @@ class KeyboardPoseLabeler:
         inside_mask = robot_voxels.to_bound_dist_flat >= self.hex_state.LEG_BOUNDARY_HARD_MARGIN
         leg_points_R = []
         for leg_index in range(6):
-            reachable = robot_voxels.robot_reachable_legs[..., leg_index].any(axis=1)
+            reachable = robot_voxels.robot_reachable_legs[:, self.branches_index[leg_index], leg_index]
             # reachable = reachable&within_mask&inside_mask[:,leg_index]
             reachable = reachable&within_force_mask&inside_mask[:,leg_index]
             # reachable = reachable&within_force_mask&within_mask
@@ -312,13 +315,13 @@ class KeyboardPoseLabeler:
         self._show_cloud("query_highlight", self.query_highlight_cloud, QUERY_GREEN,point_size=15.0)
 
     def _update_feasible_landing_geometry(self, landing_idx: np.ndarray, leg_mask: np.ndarray):
-        """按每条腿当前可行 mask 高亮可行落脚点。"""
+        """按已选分支的 (6, 候选点数) mask 高亮可行落脚点。"""
         assert self.vis is not None
         landing_idx = np.asarray(landing_idx, dtype=np.int64).reshape(-1)
         leg_mask = np.asarray(leg_mask, dtype=bool)
         landing_points = self.pointmap.landing_points[landing_idx]
         for leg_index, cloud in enumerate(self.feasible_landing_clouds):
-            feasible = leg_mask[leg_index].any(axis=-1)
+            feasible = leg_mask[leg_index]
             self._set_cloud_points(cloud, landing_points[feasible])
             self._show_cloud(f"feasible_landing_{leg_index}", cloud, LEG_COLORS[leg_index])
 
@@ -415,9 +418,11 @@ class KeyboardPoseLabeler:
                 self.state.W_T_R,
                 points_idx=query_idx,
             )
+            # 每条腿只使用配置指定的 IK 分支，得到 (6, 候选点数) mask。
+            leg_mask = np.asarray(leg_mask, dtype=bool)[np.arange(6), :, self.branches_index]
             self._update_feasible_landing_geometry(landing_idx, leg_mask)
             body_valid = bool(np.asarray(body_cf_mask, dtype=bool).all())
-            leg_counts = np.sum(np.asarray(leg_mask).any(axis=-1), axis=1).astype(np.int32)
+            leg_counts = np.sum(leg_mask, axis=1).astype(np.int32)
             weak_valid = bool(body_valid and (leg_counts >= 1).all())
             strong_valid = bool(body_valid and (leg_counts >= 6).all())
             score = -100.0 if not body_valid else float(leg_counts.min() + 0.05 * leg_counts.sum())

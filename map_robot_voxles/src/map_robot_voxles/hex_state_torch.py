@@ -19,6 +19,7 @@ from scipy.spatial import cKDTree
 import torch
 
 from hex_kinematic.kinematic_torch import KinematicTorch
+from .cache_tools import validate_branches_index
 
 
 def resolve_device(device="auto"):
@@ -192,13 +193,16 @@ class VoxelsTorch:
 
 @dataclass(frozen=True)
 class PreparedCandidates:
-    """Device-resident, deduplicated candidate rows. Prepare once per retraction."""
+    """Device-resident candidate rows with optional fixed per-leg IK branches."""
     indices: torch.Tensor
     branches: torch.Tensor
     valid: torch.Tensor
+    branches_index: torch.Tensor | None = None
 
     def select(self, rows):
-        return PreparedCandidates(self.indices[rows], self.branches[rows], self.valid[rows])
+        return PreparedCandidates(
+            self.indices[rows], self.branches[rows], self.valid[rows], self.branches_index,
+        )
 
 
 @dataclass
@@ -535,8 +539,8 @@ class HexStateTorch:
                     & self.reachable[flat, :, leg_ids] & (ankle_distance >= self.LEG_ANKLE_HARD_MARGIN))
         return idx, landing_idx, body_free.cpu().numpy(), feasible.cpu().numpy()
 
-    def prepare_candidates(self, rows, sol_index=1):
-        """Setup-only packing of ragged CPU rows, including branch validation."""
+    def prepare_candidates(self, rows, sol_index=1, *, branches_index=None):
+        """Pack ragged rows and optional LB, LF, LM, RB, RF, RM branch indices."""
         rows = [np.asarray(row) for row in rows]
         width = max((row.size for row in rows), default=0)
         packed = np.full((len(rows), width), -1, dtype=np.int64)
@@ -544,9 +548,9 @@ class HexStateTorch:
             if row.ndim != 1 or (row.size and not np.issubdtype(row.dtype, np.integer)):
                 raise ValueError("candidate rows must be one-dimensional integer indices")
             packed[i, :row.size] = row
-        return self._canonicalize(packed, sol_index)
+        return self._canonicalize(packed, sol_index, branches_index=branches_index)
 
-    def _canonicalize(self, points_idx, sol_index):
+    def _canonicalize(self, points_idx, sol_index, *, branches_index=None):
         indices = torch.as_tensor(points_idx, device=self.device)
         if indices.ndim != 2 or indices.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
             raise ValueError("points_idx must be an integer (B,N) array")
@@ -570,21 +574,35 @@ class HexStateTorch:
                 raise ValueError("duplicate landing point has conflicting IK branches")
             valid = valid & torch.cat((torch.ones_like(valid[:, :1]), ~repeated), -1)
         safe = indices.clamp(min=0, max=max(self.landing_count-1, 0))
-        return PreparedCandidates(safe, branches, valid)
+        leg_branches = None
+        if branches_index is not None:
+            values = (branches_index if isinstance(branches_index, torch.Tensor)
+                      else validate_branches_index(branches_index))
+            leg_branches = torch.as_tensor(values, device=self.device)
+            if (leg_branches.shape != (6,)
+                    or leg_branches.dtype not in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+                    or not bool(((leg_branches == 0) | (leg_branches == 1)).all())):
+                raise ValueError("branches_index must contain six integer branch indices (0 or 1)")
+            leg_branches = leg_branches.long().clone()
+        return PreparedCandidates(safe, branches, valid, leg_branches)
 
     @torch.inference_mode()
-    def RobotFeasiCost(self, W_T_R, points_idx, sol_index=1, *, return_details=False):
+    def RobotFeasiCost(self, W_T_R, points_idx, sol_index=1, *, return_details=False,
+                      branches_index=None):
         """Score a batch; optionally return (cost, per-leg count diagnostics).
 
         ``return_details`` is useful when comparing mixed/double precision near
         hard thresholds. The CMA hot path requests only costs.
+        ``branches_index`` selects six per-leg IK branches for raw candidate
+        indices. PreparedCandidates retain the branches set during preparation.
         All penalties and hard counts use the class BODY_/LEG_ constants.
         NaN/-inf margins mean 0 N; +inf has zero force penalty.
         """
         poses = torch.as_tensor(W_T_R, device=self.device, dtype=self.dtype)
         if poses.ndim != 3 or poses.shape[1:] != (4, 4):
             raise ValueError("W_T_R must have shape (B,4,4)")
-        candidates = points_idx if isinstance(points_idx, PreparedCandidates) else self._canonicalize(points_idx, sol_index)
+        candidates = (points_idx if isinstance(points_idx, PreparedCandidates) else
+                      self._canonicalize(points_idx, sol_index, branches_index=branches_index))
         if candidates.indices.shape[0] != len(poses) or candidates.indices.device != self.device:
             raise ValueError("candidate batch/device does not match poses")
         if not len(poses):
@@ -620,7 +638,8 @@ class HexStateTorch:
         leg_points = self.kin._R2B(robot_points[:, None], self.leg_ids)
         leg_normals = self.kin.RVectorToLeg(robot_normals[:, None], self.leg_ids)
         flat = self.leg_voxels.Pos2FlatIndex(leg_points)
-        branches = candidates.branches[:, None]
+        branches = (candidates.branches[:, None] if candidates.branches_index is None
+                    else candidates.branches_index[None, :, None])
         xb3, ankle = self.x_b3[flat, branches], self.ankle_pos[flat, branches]
         score_mask = (candidates.valid[:, None] & self.leg_voxels.IsInsideRange(leg_points)
                       & self.reachable[flat, branches, self.leg_ids]

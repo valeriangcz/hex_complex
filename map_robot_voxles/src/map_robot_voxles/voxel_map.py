@@ -9,6 +9,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt, map_coordinates, label
 from hex_kinematic import Kinematic, LEG_NAMES
 from .point_map import PointMap
+from .cache_tools import validate_branches_index
 from spatialmath import SE3
 import os
 import trimesh
@@ -1353,7 +1354,7 @@ class HexState:
         W_T_R:SE3,
         points_idx:Union[None|np.ndarray]=None,
         sol_index:int=1,
-        *, return_details:bool=False,
+        *, return_details:bool=False, branches_index=None,
     ):
         """计算身体碰撞、每腿硬可行点数量和最优六个落脚候选的代价。
 
@@ -1378,14 +1379,18 @@ class HexState:
         ``return_details=True`` 返回 (cost, details)，含原评分计算中的逐点指标，
         供离线分析复用；默认仍只返回 float，不改变优化代价。
         ``sol_index`` 是全部六条腿共用的 IK 分支索引，只能为 0 或 1。
+        ``branches_index`` 可指定长度为 6 的逐腿分支，提供时覆盖 ``sol_index``。
         """
-        if (
-            isinstance(sol_index,(bool,np.bool_))
-            or int(sol_index)!=sol_index
-            or sol_index not in (0,1)
-        ):
-            raise ValueError("sol_index must be 0 or 1")
-        sol_index = int(sol_index)
+        if branches_index is None:
+            if (
+                isinstance(sol_index,(bool,np.bool_))
+                or int(sol_index)!=sol_index
+                or sol_index not in (0,1)
+            ):
+                raise ValueError("sol_index must be 0 or 1")
+            branches = np.full(6, int(sol_index), dtype=np.intp)
+        else:
+            branches = validate_branches_index(branches_index)
 
         plane_max_cost = (
             (np.pi/2.0-np.deg2rad(self.LEG_PLANE_SOFT_ANGLE_DEG))
@@ -1425,10 +1430,11 @@ class HexState:
             B_points = B_points[inside_leg_mask]
             B_normals = B_normals[inside_leg_mask]
             flat_index = leg_voxels.Pos2FlatIndex(B_points)
-            x_b3 = leg_voxels.x_b3[flat_index,sol_index]
-            B_ankle_pos = leg_voxels.ankle_pos[flat_index,sol_index]
+            branch = branches[leg_index]
+            x_b3 = leg_voxels.x_b3[flat_index,branch]
+            B_ankle_pos = leg_voxels.ankle_pos[flat_index,branch]
             score_mask = (
-                self.robot_voxels.robot_reachable_legs[flat_index,sol_index,leg_index]
+                self.robot_voxels.robot_reachable_legs[flat_index,branch,leg_index]
                 &np.isfinite(x_b3).all(axis=1)
                 &np.isfinite(B_ankle_pos).all(axis=1)
             )

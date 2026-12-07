@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import List,Sequence
 from map_robot_voxles import HexState
 from .trajectory_io import load_trajectory
+from .runtime import DEFAULT_BRANCHES_INDEX, validate_branches_index
 from scipy.optimize import minimize, OptimizeResult
 class OptCfg:
     # optimize_all = False #False/True 路标点是否可以被优化
@@ -62,7 +63,9 @@ class TrajectorySampleGrid:
 
 
 class PostProcess:
-    def __init__(self,se3_path_file:str,hex_state:HexState,opt_cfg:OptCfg,output_dir=None):
+    def __init__(self,se3_path_file:str,hex_state:HexState,opt_cfg:OptCfg,output_dir=None,
+                 *, branches_index=DEFAULT_BRANCHES_INDEX):
+        self.branches_index = validate_branches_index(branches_index)
         self.se3_path:List[SE3] = []
         self.se3_path_short:List[SE3] = []
         self.se3_ctrl_poses:List[SE3] = []
@@ -120,7 +123,7 @@ class PostProcess:
                 for u in u_samples:
                     T = self.Geodesic(T1,T2,float(u))
                     _,_,body_cf_mask,leg_mask = self.hex_state.RobotFeasiCheck(T)
-                    landing_counts = leg_mask.any(axis=-1).sum(axis=-1)
+                    landing_counts = leg_mask[np.arange(6), :, self.branches_index].sum(axis=-1)
                     if body_cf_mask.all() and ((landing_counts>=3).all()):
                         continue
                     else:
@@ -519,6 +522,7 @@ class PostProcess:
             self.hex_state.RobotFeasiCost(
                 pose,
                 points_idx=indices,
+                branches_index=self.branches_index,
             )
             for pose,indices in zip(sample_poses,candidate_indices)
         ],dtype=np.float64)
@@ -562,7 +566,7 @@ class PostProcess:
                 raise RuntimeError(f"Trajectory hard check raised at {context}: {exc}") from exc
             body_mask = np.asarray(body_mask,dtype=bool)
             leg_mask = np.asarray(leg_mask,dtype=bool)
-            landing_counts = leg_mask.any(axis=-1).sum(axis=-1)
+            landing_counts = leg_mask[np.arange(6), :, self.branches_index].sum(axis=-1)
             if not body_mask.all():
                 invalid_body_count += 1
             if (landing_counts<3).any():

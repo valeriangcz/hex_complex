@@ -2,6 +2,8 @@ workspace_root: ../../..
 map_config: src/map_robot_voxles/config/pipes.yaml
 robot_config: src/map_robot_voxles/config/hex_magnetic.yaml
 output_dir: src/hex_se3/data/trajectories
+# 各腿的 IK 分支索引（0 或 1），用于标注、后处理和静态显示，顺序为 LB LF LM RB RF RM。
+branches_index: [1, 1, 1, 1, 1, 1]
 initial_pose:
   xyz: [0.0, 2.104, 1.408]  # 机器人原点的世界坐标，单位：米
   rpy_deg: [0.0, 0.0, -90.0]  # roll、pitch、yaw，单位：度；R = Rz(yaw) @ Ry(pitch) @ Rx(roll)

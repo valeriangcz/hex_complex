@@ -7,12 +7,17 @@ from spatialmath import SE3
 
 from hex_kinematic import Kinematic
 from map_robot_voxles import HexState
-from map_robot_voxles.cache_tools import load_config, resolve_path
+from map_robot_voxles.cache_tools import (
+    DEFAULT_BRANCHES_INDEX, load_config, resolve_path, validate_branches_index,
+)
 
 
 def load_scene_config(path):
     path = Path(path).expanduser().resolve()
     config = load_config(path)
+    config["branches_index"] = validate_branches_index(
+        config.get("branches_index", DEFAULT_BRANCHES_INDEX)
+    ).tolist()
     config["_config_file"] = path
     config["_workspace_root"] = Path(config["_workspace_root"])
     return config

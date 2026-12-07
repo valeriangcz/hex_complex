@@ -33,6 +33,7 @@ def main():
     app = KeyboardPoseLabeler(
         state, init_pose=pose, landing_stride=args.landing_stride,
         output_dir=output_dir,
+        branches_index=config["branches_index"],
         environment_stl_path=str(resolve_path(map_config, map_config["source_mesh"])),
     )
     app.run()

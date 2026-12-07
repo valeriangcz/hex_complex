@@ -9,6 +9,7 @@ viewer:
 follow_camera:
   enabled: true
   camera_offset: [0.3, -1.2, -0.1]
+  up_vector: [0, 0, 1]
   width: 640
   height: 480
   fps: 25
@@ -18,7 +19,11 @@ follow_camera:
 两个 `camera_offset` 均定义在机器人 **R 系**下（单位 m），世界位置为
 `p_W + R_WR @ camera_offset`，注视点为 R 原点。旧配置中的 viewer 偏移也改为按 R 系解释。
 `viewer.follow_robot: false` 时仅初始化视角，之后可用鼠标自由调整全景；设为 `true` 时持续跟随。
-两个相机使用世界 Z 轴作为上方向，偏移方向随机器人旋转，画面不跟随机身滚转。
+viewer 使用世界 Z 轴作为上方向。跟随相机的 `follow_camera.up_vector` 定义在世界坐标系下，
+默认 `[0, 0, 1]`，`[0, -1, 0]` 表示 −Y 朝上，`[-1, 0, 0]` 表示 −X 朝上。
+该向量必须包含三个有限数且长度非零，使用时会归一化并投影到成像平面。
+视线与上方向平行时，采用与视线最不平行的世界坐标轴作为备用上方向。
+相机位置偏移随机器人旋转，上方向保持在世界坐标系中。
 
 `follow_camera` 是独立相机，图像发布到 `/hex/sim/follow_camera/image_raw`，类型为
 `sensor_msgs/Image`、编码为 `rgb8`。`fps` 按仿真时间调度，实际显示帧率受仿真速度限制，
