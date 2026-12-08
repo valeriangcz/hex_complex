@@ -373,9 +373,9 @@ class IsaacGymBackend:
             left = np.cross(up, forward)
         left /= np.linalg.norm(left)
         up = np.cross(forward, left)
-        # Isaac Gym camera axes are +X forward, +Y left, +Z up.
+        # Isaac Gym camera axes are +X right, +Y up, -Z forward (OpenGL).
         transform = np.eye(4)
-        transform[:3, :3] = np.column_stack((forward, left, up))
+        transform[:3, :3] = np.column_stack((-left, up, -forward))
         transform[:3, 3] = camera
         position, quaternion = transform_to_xyzw(transform)
         pose = self.gymapi.Transform(

@@ -24,12 +24,12 @@ from scipy.spatial.transform import Rotation
 
 # ======================== 用户配置 ========================
 WORKSPACE_ROOT = Path(__file__).resolve().parents[4]
-H5_FILE = WORKSPACE_ROOT / 'data/h5_log/complex_20261204_213421_736051_f590da9a.h5'
+H5_FILE = WORKSPACE_ROOT / 'data/h5_log/complex_20261208_101531_489149_01d4d860.h5'
 ROBOT_URDF = WORKSPACE_ROOT/'src/hex_kinematic/resources/hex_magnetic/urdf/hex_all_magnetic_colored.urdf'  # None：读取 H5 config_json 中的 robot_urdf
 REFERENCE_PATH = None  # None：读取 H5 reference_path 中的输入 JSON 路径
-MAP_STL = WORKSPACE_ROOT / 'src/map_robot_voxles/resources/maps/ship_hull_for_view_aligned.STL'
+MAP_STL = WORKSPACE_ROOT / 'src/map_robot_voxles/resources/maps/two_walls.STL'
 OUTPUT_DIRECTORY = WORKSPACE_ROOT / 'data/recording_visualization'  # 自动追加 H5 文件名
-SNAPSHOT_TIMES_S = [0,50,100,150,200,250,280,330,350,380]  # 相对首次 RUNNING 的主机接收时间
+SNAPSHOT_TIMES_S = [20,50]  # 相对首次 RUNNING 的主机接收时间
 SWING_LEGS_BY_SNAPSHOT = {2: ['rf'], 5: ['lb']}
 enable_all_swing = True  # True：整份 H5 的全部摆动；False：按 SWING_LEGS_BY_SNAPSHOT 选择
 SYNC_TOLERANCE_S = .05

@@ -13,8 +13,8 @@
   <arg name="viewer_video_size" default="3840x2160"/>
   <arg name="camera_video_size" default="1280x960"/>
   <arg name="recording_dir" default=""/>
-  <arg name="viewer_window_id" default="0x7000009"/>
-  <arg name="camera_window_id" default="0x680000a"/>
+  <arg name="viewer_window_id" default="0x5400009"/>
+  <arg name="camera_window_id" default="0x3c0000a"/>
   <arg name="publish_clock" default="false"/>
   <arg name="data_root" default=""/>
   <arg name="output_dir" default=""/>

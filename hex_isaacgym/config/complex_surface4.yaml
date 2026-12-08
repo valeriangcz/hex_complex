@@ -1,5 +1,5 @@
-# isaacgym_python: /home/val/Downloads/IsaacGym_Preview_4_Package/isaacgym/python
-isaacgym_python: /opt/IsaacGym_Preview_4_Package/isaacgym/python
+isaacgym_python: /home/val/Downloads/IsaacGym_Preview_4_Package/isaacgym/python
+# isaacgym_python: /opt/IsaacGym_Preview_4_Package/isaacgym/python
 device: cpu
 viewer:
   follow_robot: false  # false: 固定视角，允许鼠标自由调整
@@ -8,8 +8,8 @@ viewer:
 follow_camera:
   enabled: true
   # camera_offset: [0.3, 0.4, 1.2]  # ship hull 用R 系偏移，朝向 R 原点
-  camera_offset: [0.3, 0.6, 0.1]  #complex surface 用 R 系偏移，朝向 R 原点
-  up_vector: [0, -1, 0]  # 画面上方向（世界系），[0,-1,0] 为 -Y，[-1,0,0] 为 -X
+  camera_offset: [0.4, 0.6, 0.1]  #complex surface 用 R 系偏移，朝向 R 原点
+  up_vector: [0, 1, 0] # 画面上方向（世界系），[0,-1,0] 为 -Y，[-1,0,0] 为 -X
   width: 1280
   height: 960
   fps: 55
